@@ -80,7 +80,7 @@ func _solve_intersecton_of_circles() -> Reachability:
 
 	var d: float = sqrt(_n)
 	var x: float = (_n + r ** 2 - R ** 2) / (2.0 * d)
-	var y: float = sqrt(maxf(0.0, r ** 2 - x ** 2)) * (-1.0 if flip_orientation else 1.0)
+	var y: float = sqrt(r ** 2 - x ** 2) * (-1.0 if flip_orientation else 1.0)
 
 	var U: Vector2 = _u / d
 
