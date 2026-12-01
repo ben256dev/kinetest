@@ -47,11 +47,8 @@
 
     .intel_syntax noprefix
 
-/* FUNC_BEGIN name, nxmm[, nargs]: nxmm = how many of xmm6.. the body
- * clobbers; nargs = 3 (default) or 5. With 5 arguments the SysV registers
- * are rdi, rsi, rdx, rcx, r8; on Windows the 4th arrives in r9 and the 5th
- * on the stack above the 32-byte shadow space. */
-.macro FUNC_BEGIN name, nxmm, nargs=3
+/* FUNC_BEGIN name, nxmm: nxmm = how many of xmm6.. the body clobbers. */
+.macro FUNC_BEGIN name, nxmm
     .globl  \name
 #if defined(_WIN32)
     .def    \name; .scl 2; .type 32; .endef
@@ -92,11 +89,6 @@
     mov     rdi, rcx
     mov     rsi, rdx
     mov     rdx, r8
-    .if \nargs > 3
-    mov     rcx, r9
-    /* return address + shadow space (8 + 32), the two pushes, the alloc */
-    mov     r8, qword ptr [rsp + 16 * \nxmm + 8 + 16 + 40]
-    .endif
 #endif
 .endm
 
@@ -136,8 +128,6 @@
     .p2align 4
 sign_x:                         /* flips the sign of lane 0 only */
     .long 0x80000000, 0, 0, 0
-sign_y:                         /* flips the sign of lane 1 only */
-    .long 0, 0x80000000, 0, 0
 half4:      .float 0.5, 0.5, 0.5, 0.5
 one:        .float 1.0
 two:        .float 2.0
@@ -145,6 +135,7 @@ half:       .float 0.5
 three_half: .float 1.5
 tiny:       .float 1.0e-30
 flt_max:    .long 0x7f7fffff            /* largest finite float */
+zero:       .float 0.0
 
     .text
 
@@ -411,357 +402,380 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
  * = (S, S) and u^2 + swap(u^2) = (n, n) are bit-equal in both lanes
  * (commutative); far and close each get their own broadcast register; s
  * comes from divps. Lanes 2-3 hold only harmless values (0/inf/NaN or a
- * copy) and are never stored. */
+ * copy) and are never stored.
+ *
+ * Unlike the solvers above, these are written for both ABIs directly:
+ * arguments through KA0..KA4 and only xmm0-xmm5 (volatile on Windows too;
+ * base is re-read at the store instead of being kept live), so they are
+ * leaf functions with no prologue, no saves and no unwind data on either
+ * ABI. */
+#if defined(_WIN32)
+#  define KA0 rcx
+#  define KA1 rdx
+#  define KA2 r8
+#  define KA3 r9
+#  define KA4 r11                       /* loaded from [rsp + 40] */
+#  define LOAD_KA4 mov r11, qword ptr [rsp + 40]
+#else
+#  define KA0 rdi
+#  define KA1 rsi
+#  define KA2 rdx
+#  define KA3 rcx
+#  define KA4 r8
+#  define LOAD_KA4
+#endif
+
+.macro KFUNC name
+    .globl  \name
+#if defined(_WIN32)
+    .def    \name; .scl 2; .type 32; .endef
+#elif !defined(__APPLE__)
+    .type   \name, @function
+#endif
+    .p2align 4
+\name:
+.endm
+
+.macro KFUNC_END name
+#if !defined(_WIN32) && !defined(__APPLE__)
+    .size   \name, . - \name
+#endif
+.endm
 
 /* K_STATUS: the failure exits, off the hot path (which sets no status
  * until it succeeds): 6 invalid, 7 zero distance, 8 a negative factor
  * (r10d = sign mask, bit 0 = far < 0: too far, else close < 0: too close). */
-.macro K_STATUS nxmm
+.macro K_STATUS
 6:
     mov     eax, 1
-    EPILOGUE \nxmm
+    ret
 7:
     mov     eax, 2
-    EPILOGUE \nxmm
+    ret
 8:
     mov     eax, 3
     test    r10d, 1
     jnz     9f
     mov     eax, 4
 9:
-    EPILOGUE \nxmm
+    ret
 .endm
 
-/* K_SIGNS: xmm2 = (far, ..), xmm6 = (close, ..): branch to 8 if either is
- * negative. Clobbers xmm1. */
+/* K_FINITE x, t: xmm\x = S + n; status 1 unless it is <= FLT_MAX (an
+ * inf/NaN length or an inf/NaN/overflowing n makes it inf or NaN; jb is
+ * also taken when unordered). Clobbers xmm\t, which must differ from
+ * xmm\x. Then status 2 if n (xmm5 lane 0) == 0, against a constant so no
+ * zero register is held. */
+.macro K_FINITE x, t
+    movss   xmm\t, dword ptr [rip + flt_max]
+    ucomiss xmm\t, xmm\x
+    jb      6f
+    ucomiss xmm5, dword ptr [rip + zero]
+    je      7f                              /* n == 0 */
+.endm
+
+/* K_SIGNS: xmm2 = (far, ..), xmm0 = (close, ..): branch to 8 if either is
+ * negative (exact zeros are +0). Clobbers xmm1. */
 .macro K_SIGNS
     movaps  xmm1, xmm2
-    unpcklps xmm1, xmm6                     /* (far, close, ..) */
+    unpcklps xmm1, xmm0                     /* (far, close, ..) */
     movmskps r10d, xmm1
     test    r10d, 3
     jnz     8f
 .endm
 
-/* K_TAIL (SSE2): xmm2 = (far, far), xmm6 = (close, close), xmm5 = (n, n),
- * xmm7 = (D*S + n, ..), xmm3 = base, xmm4 = u. Writes the requested
- * midjoints (rsi pos, rdx neg) and returns 0. */
-.macro K_TAIL nxmm
+/* K_TAIL (SSE2): xmm2 = (far, ..), xmm0 = (close, ..), xmm5 = (n, n),
+ * xmm3 = (D*S + n, ..), xmm4 = u; \base points at base. Writes the
+ * requested midjoints (\pos, \neg may be NULL) and returns 0. */
+.macro K_TAIL base, pos, neg
     movaps  xmm1, xmmword ptr [rip + half4]
     divps   xmm1, xmm5                      /* (s, s) = 0.5 / n */
-    mulps   xmm7, xmm1                      /* (a, a) */
+    mulps   xmm3, xmm1                      /* (a, a) */
     mulps   xmm2, xmm1                      /* far * s */
-    mulps   xmm6, xmm1                      /* close * s */
-    mulps   xmm2, xmm6
+    mulps   xmm0, xmm1                      /* close * s */
+    mulps   xmm2, xmm0
     sqrtps  xmm2, xmm2                      /* (h, h) */
-    mulps   xmm7, xmm4
-    addps   xmm7, xmm3                      /* m = base + a*u */
-    pshufd  xmm6, xmm4, 0xE1
-    xorps   xmm6, xmmword ptr [rip + sign_x] /* perp(u) = (-uy, ux) */
-    mulps   xmm6, xmm2                      /* h * perp(u) */
-    test    rsi, rsi
+    mulps   xmm3, xmm4
+    movsd   xmm5, qword ptr [\base]
+    addps   xmm3, xmm5                      /* m = base + a*u */
+    pshufd  xmm0, xmm4, 0xE1
+    xorps   xmm0, xmmword ptr [rip + sign_x] /* perp(u) = (-uy, ux) */
+    mulps   xmm0, xmm2                      /* h * perp(u) */
+    test    \pos, \pos
     jz      1f
-    movaps  xmm0, xmm7
-    addps   xmm0, xmm6                      /* m + h*perp(u) */
-    movlps  qword ptr [rsi], xmm0
+    movaps  xmm1, xmm3
+    addps   xmm1, xmm0                      /* m + h*perp(u) */
+    movlps  qword ptr [\pos], xmm1
 1:
-    test    rdx, rdx
+    test    \neg, \neg
     jz      2f
-    subps   xmm7, xmm6                      /* m - h*perp(u) */
-    movlps  qword ptr [rdx], xmm7
+    subps   xmm3, xmm0                      /* m - h*perp(u) */
+    movlps  qword ptr [\neg], xmm3
 2:
     xor     eax, eax
-    EPILOGUE \nxmm
+    ret
 .endm
 
-/* K_N (SSE2): xmm4 = u -> xmm5 = (n, n), n = ux^2 + uy^2. Clobbers xmm6. */
+/* K_N (SSE2): xmm4 = u -> xmm5 = (n, n), n = ux^2 + uy^2. Clobbers xmm0. */
 .macro K_N
     movaps  xmm5, xmm4
     mulps   xmm5, xmm5
-    pshufd  xmm6, xmm5, 0xE1
-    addps   xmm5, xmm6
+    pshufd  xmm0, xmm5, 0xE1
+    addps   xmm5, xmm0
 .endm
 
-/* K_ND (SSE2): xmm4 = u -> xmm5 = (nd, nd) double, nd = ux^2 + uy^2 with
- * the products exact; xmm9 = (n, n, 0, 0) float = (float)nd. Clobbers xmm6. */
+/* K_ND (SSE2): xmm4 = u -> xmm0 = (nd, nd) double (exact products),
+ * xmm5 = (n, n, 0, 0) float = (float)nd. */
 .macro K_ND
-    cvtps2pd xmm5, xmm4
-    mulpd   xmm5, xmm5                      /* (ux^2, uy^2) exact */
-    movapd  xmm6, xmm5
-    shufpd  xmm6, xmm6, 1
-    addpd   xmm5, xmm6                      /* (nd, nd), bit-equal lanes */
-    cvtpd2ps xmm9, xmm5
+    cvtps2pd xmm0, xmm4
+    mulpd   xmm0, xmm0
+    movapd  xmm5, xmm0
+    shufpd  xmm5, xmm5, 1
+    addpd   xmm0, xmm5                      /* (nd, nd), bit-equal lanes */
+    cvtpd2ps xmm5, xmm0
+.endm
+
+/* K_DBL_FACTORS: xmm0 = (nd, nd), xmm2 = (S^2, D^2) double -> status 3/4
+ * from their signs, else xmm2 = (far, ..), xmm0 = (close, ..) float. */
+.macro K_DBL_FACTORS
+    movapd  xmm3, xmm0
+    movsd   xmm3, xmm2                      /* (S^2, nd) */
+    movsd   xmm2, xmm0                      /* (nd, D^2) */
+    subpd   xmm3, xmm2                      /* (far, close) double */
+    movmskpd r10d, xmm3
+    test    r10d, r10d
+    jnz     8f
+    cvtpd2ps xmm3, xmm3                     /* (far, close) float */
+    pshufd  xmm2, xmm3, 0x00
+    pshufd  xmm0, xmm3, 0x55
 .endm
 
 /* int asm_planar_two_link_solve_circles_k(const Limb *, Vec2 *pos, Vec2 *neg) */
-    FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_k), 2
-    movsd   xmm1, qword ptr [rdi + 16]      /* (r, R, 0, 0) */
+    KFUNC SYM(asm_planar_two_link_solve_circles_k)
+    movsd   xmm1, qword ptr [KA0 + 16]      /* (r, R, 0, 0) */
     pshufd  xmm2, xmm1, 0xE1                /* (R, r, 0, 0) */
     /* min(r, R) > 0: both positive unless one is NaN, and a NaN length
      * fails the S + n check below with the same status 1. */
-    movaps  xmm6, xmm1
-    minss   xmm6, xmm2
-    xorps   xmm0, xmm0
-    ucomiss xmm6, xmm0
+    movaps  xmm0, xmm1
+    minss   xmm0, xmm2
+    xorps   xmm3, xmm3
+    ucomiss xmm0, xmm3
     jbe     6f
-    movsd   xmm3, qword ptr [rdi]           /* base */
-    movsd   xmm4, qword ptr [rdi + 8]
-    subps   xmm4, xmm3                      /* u */
+    movsd   xmm4, qword ptr [KA0 + 8]
+    movsd   xmm0, qword ptr [KA0]
+    subps   xmm4, xmm0                      /* u */
     K_N
-    movaps  xmm6, xmm1
-    addps   xmm6, xmm2                      /* (S, S) */
+    movaps  xmm0, xmm1
+    addps   xmm0, xmm2                      /* (S, S) */
     subps   xmm1, xmm2                      /* (D, -D) */
-    movaps  xmm7, xmm6
-    addss   xmm7, xmm5                      /* S + n, NaN if n or a length is */
-    movss   xmm2, dword ptr [rip + flt_max]
-    ucomiss xmm2, xmm7
-    jb      6f                              /* inf/NaN length, n inf/NaN: 1 */
-    ucomiss xmm5, xmm0
-    je      7f                              /* n == 0 */
-
-    movaps  xmm7, xmm1
-    mulss   xmm7, xmm6                      /* D*S */
-    shufps  xmm7, xmm7, 0
-    addps   xmm7, xmm5                      /* (D*S + n, ..) */
-    movaps  xmm2, xmm6
-    mulps   xmm2, xmm6                      /* (S^2, S^2) */
-    mulps   xmm1, xmm1                      /* (D^2, D^2) */
-    subps   xmm2, xmm5                      /* (far, far) */
-    movaps  xmm6, xmm5
-    subps   xmm6, xmm1                      /* (close, close) */
+    movaps  xmm2, xmm0
+    addss   xmm2, xmm5                      /* S + n */
+    K_FINITE 2, 3
+    movaps  xmm3, xmm1
+    mulss   xmm3, xmm0                      /* D*S */
+    shufps  xmm3, xmm3, 0
+    addps   xmm3, xmm5                      /* (D*S + n, ..) */
+    movaps  xmm2, xmm0
+    mulps   xmm2, xmm0
+    subps   xmm2, xmm5                      /* (far, ..) = S^2 - n */
+    mulps   xmm1, xmm1                      /* (D^2, ..) */
+    movaps  xmm0, xmm5
+    subps   xmm0, xmm1                      /* (close, ..) = n - D^2 */
     K_SIGNS
-    K_TAIL 2
-    K_STATUS 2
-    FUNC_END SYM(asm_planar_two_link_solve_circles_k)
+    K_TAIL  KA0, KA1, KA2
+    K_STATUS
+    KFUNC_END SYM(asm_planar_two_link_solve_circles_k)
 
 /* int asm_planar_two_link_solve_circles_k_dbl(const Limb *, Vec2 *pos, Vec2 *neg)
  * far and close in double: products of floats and r +- R are exact there,
  * so each factor is rounded once, from exact inputs (n to 53 bits). */
-    FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_k_dbl), 4
-    movsd   xmm1, qword ptr [rdi + 16]      /* (r, R, 0, 0) */
+    KFUNC SYM(asm_planar_two_link_solve_circles_k_dbl)
+    movsd   xmm1, qword ptr [KA0 + 16]      /* (r, R, 0, 0) */
     pshufd  xmm2, xmm1, 0xE1                /* (R, r, 0, 0) */
-    movaps  xmm6, xmm1
-    minss   xmm6, xmm2                      /* min(r, R) > 0 (see the k variant) */
-    xorps   xmm0, xmm0
-    ucomiss xmm6, xmm0
+    movaps  xmm0, xmm1
+    minss   xmm0, xmm2                      /* min(r, R) > 0 (see the k variant) */
+    xorps   xmm3, xmm3
+    ucomiss xmm0, xmm3
     jbe     6f
-    movsd   xmm3, qword ptr [rdi]
-    movsd   xmm4, qword ptr [rdi + 8]
-    subps   xmm4, xmm3                      /* u */
-    K_ND                                    /* xmm5 = (nd, nd), xmm9 = (n, n) */
-
-    cvtps2pd xmm8, xmm1                     /* (r, R) double */
-    movapd  xmm7, xmm8
-    shufpd  xmm7, xmm7, 1                   /* (R, r) */
-    movapd  xmm6, xmm8
-    addsd   xmm6, xmm7                      /* S (exact) */
-    subsd   xmm8, xmm7                      /* D (exact) */
-    unpcklpd xmm6, xmm8
-    mulpd   xmm6, xmm6                      /* (S^2, D^2) exact */
-
-    movaps  xmm7, xmm1
-    addps   xmm7, xmm2                      /* (S, S) float */
+    movsd   xmm4, qword ptr [KA0 + 8]
+    movsd   xmm0, qword ptr [KA0]
+    subps   xmm4, xmm0                      /* u */
+    cvtps2pd xmm0, xmm1                     /* (r, R) double */
+    movaps  xmm3, xmm1
+    addss   xmm3, xmm2                      /* S float */
     subss   xmm1, xmm2                      /* D float */
-    movaps  xmm8, xmm7
-    addss   xmm8, xmm9
-    movss   xmm2, dword ptr [rip + flt_max]
-    ucomiss xmm2, xmm8
-    jb      6f
-    ucomiss xmm9, xmm0
+    mulss   xmm1, xmm3                      /* D*S float */
+    movapd  xmm5, xmm0
+    shufpd  xmm5, xmm5, 1                   /* (R, r) */
+    movapd  xmm2, xmm0
+    addsd   xmm2, xmm5                      /* S exact */
+    subsd   xmm0, xmm5                      /* D exact */
+    unpcklpd xmm2, xmm0
+    mulpd   xmm2, xmm2                      /* (S^2, D^2) exact */
+    K_ND                                    /* xmm0 = (nd, nd), xmm5 = (n, n) */
+    addss   xmm3, xmm5                      /* S + n */
+    /* No register is free here for K_FINITE: compare against memory. */
+    ucomiss xmm3, dword ptr [rip + flt_max]
+    ja      6f
+    jp      6f                              /* unordered: NaN */
+    ucomiss xmm5, dword ptr [rip + zero]
     je      7f
-
-    movapd  xmm8, xmm5
-    movsd   xmm8, xmm6                      /* (S^2, nd) */
-    movsd   xmm6, xmm5                      /* (nd, D^2) */
-    subpd   xmm8, xmm6                      /* (far, close) double */
-    movmskpd r10d, xmm8
-    test    r10d, r10d
-    jnz     8f
-    cvtpd2ps xmm8, xmm8                     /* (far, close) float */
-    pshufd  xmm2, xmm8, 0x00                /* (far, ..) */
-    pshufd  xmm6, xmm8, 0x55                /* (close, ..) */
-
-    mulss   xmm1, xmm7                      /* D*S (float) */
-    shufps  xmm1, xmm1, 0
-    movaps  xmm7, xmm9
-    addps   xmm7, xmm1                      /* (D*S + n, ..) */
-    movaps  xmm5, xmm9                      /* (n, n) */
-    K_TAIL 4
-    K_STATUS 4
-    FUNC_END SYM(asm_planar_two_link_solve_circles_k_dbl)
+    K_DBL_FACTORS
+    movaps  xmm3, xmm1
+    shufps  xmm3, xmm3, 0
+    addps   xmm3, xmm5                      /* (D*S + n, ..) */
+    K_TAIL  KA0, KA1, KA2
+    K_STATUS
+    KFUNC_END SYM(asm_planar_two_link_solve_circles_k_dbl)
 
 /* int asm_planar_two_link_solve_circles_k_leg(const Leg *, const Vec2 *base,
  *     const Vec2 *end_effector, Vec2 *pos, Vec2 *neg)
  * Leg (C3 Leg / C planar_two_link_leg): 0 radii_sum, 4 sum_sq, 8 diff_sq,
  * 12 rr_diff, 16 radii_diff, 20 valid (byte). */
-    FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_k_leg), 2, 5
-    cmp     byte ptr [rdi + 20], 0
+    KFUNC SYM(asm_planar_two_link_solve_circles_k_leg)
+    LOAD_KA4
+    cmp     byte ptr [KA0 + 20], 0
     je      6f                              /* invalid lengths */
-    movsd   xmm3, qword ptr [rsi]           /* base */
-    movsd   xmm4, qword ptr [rdx]
-    subps   xmm4, xmm3                      /* u */
-    mov     rsi, rcx                        /* pos */
-    mov     rdx, r8                         /* neg */
+    movsd   xmm4, qword ptr [KA2]
+    movsd   xmm0, qword ptr [KA1]
+    subps   xmm4, xmm0                      /* u */
     K_N
-    movss   xmm7, dword ptr [rdi]
-    addss   xmm7, xmm5                      /* S + n */
-    movss   xmm2, dword ptr [rip + flt_max]
-    ucomiss xmm2, xmm7
-    jb      6f
-    xorps   xmm0, xmm0
-    ucomiss xmm5, xmm0
-    je      7f
-
-    movsd   xmm1, qword ptr [rdi + 4]       /* (S^2, D^2) */
-    pshufd  xmm2, xmm1, 0x00                /* (S^2, ..) */
-    pshufd  xmm1, xmm1, 0x55                /* (D^2, ..) */
-    subps   xmm2, xmm5                      /* (far, far) */
-    movaps  xmm6, xmm5
-    subps   xmm6, xmm1                      /* (close, close) */
-    movss   xmm7, dword ptr [rdi + 12]
-    shufps  xmm7, xmm7, 0
-    addps   xmm7, xmm5                      /* ((r^2 - R^2) + n, ..) */
+    movss   xmm0, dword ptr [KA0]
+    addss   xmm0, xmm5                      /* S + n */
+    K_FINITE 0, 1
+    movsd   xmm1, qword ptr [KA0 + 4]       /* (S^2, D^2) */
+    pshufd  xmm2, xmm1, 0x00
+    pshufd  xmm1, xmm1, 0x55
+    subps   xmm2, xmm5                      /* (far, ..) */
+    movaps  xmm0, xmm5
+    subps   xmm0, xmm1                      /* (close, ..) */
+    movss   xmm3, dword ptr [KA0 + 12]
+    shufps  xmm3, xmm3, 0
+    addps   xmm3, xmm5                      /* ((r^2 - R^2) + n, ..) */
     K_SIGNS
-    K_TAIL 2
-    K_STATUS 2
-    FUNC_END SYM(asm_planar_two_link_solve_circles_k_leg)
+    K_TAIL  KA1, KA3, KA4
+    K_STATUS
+    KFUNC_END SYM(asm_planar_two_link_solve_circles_k_leg)
 
 /* int asm_planar_two_link_solve_circles_k_leg_dbl(const LegDbl *, const Vec2 *base,
  *     const Vec2 *end_effector, Vec2 *pos, Vec2 *neg)
  * LegDbl: 0 sum_sq (double), 8 diff_sq (double), 16 radii_sum, 20 rr_diff,
  * 24 valid (byte). */
-    FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_k_leg_dbl), 4, 5
-    cmp     byte ptr [rdi + 24], 0
+    KFUNC SYM(asm_planar_two_link_solve_circles_k_leg_dbl)
+    LOAD_KA4
+    cmp     byte ptr [KA0 + 24], 0
     je      6f
-    movsd   xmm3, qword ptr [rsi]
-    movsd   xmm4, qword ptr [rdx]
-    subps   xmm4, xmm3                      /* u */
-    mov     rsi, rcx
-    mov     rdx, r8
-    K_ND                                    /* xmm5 = (nd, nd), xmm9 = (n, n) */
-    movss   xmm7, dword ptr [rdi + 16]
-    addss   xmm7, xmm9                      /* S + n */
-    movss   xmm2, dword ptr [rip + flt_max]
-    ucomiss xmm2, xmm7
-    jb      6f
-    xorps   xmm0, xmm0
-    ucomiss xmm9, xmm0
-    je      7f
+    movsd   xmm4, qword ptr [KA2]
+    movsd   xmm0, qword ptr [KA1]
+    subps   xmm4, xmm0                      /* u */
+    K_ND                                    /* xmm0 = (nd, nd), xmm5 = (n, n) */
+    movss   xmm3, dword ptr [KA0 + 16]
+    addss   xmm3, xmm5                      /* S + n */
+    K_FINITE 3, 2
+    movupd  xmm2, xmmword ptr [KA0]         /* (S^2, D^2) double */
+    K_DBL_FACTORS
+    movss   xmm3, dword ptr [KA0 + 20]
+    shufps  xmm3, xmm3, 0
+    addps   xmm3, xmm5                      /* ((r^2 - R^2) + n, ..) */
+    K_TAIL  KA1, KA3, KA4
+    K_STATUS
+    KFUNC_END SYM(asm_planar_two_link_solve_circles_k_leg_dbl)
 
-    movupd  xmm6, xmmword ptr [rdi]         /* (S^2, D^2) double */
-    movapd  xmm8, xmm5
-    movsd   xmm8, xmm6                      /* (S^2, nd) */
-    movsd   xmm6, xmm5                      /* (nd, D^2) */
-    subpd   xmm8, xmm6                      /* (far, close) */
-    movmskpd r10d, xmm8
-    test    r10d, r10d
-    jnz     8f
-    cvtpd2ps xmm8, xmm8
-    pshufd  xmm2, xmm8, 0x00                /* (far, ..) */
-    pshufd  xmm6, xmm8, 0x55                /* (close, ..) */
-    movss   xmm7, dword ptr [rdi + 20]
-    shufps  xmm7, xmm7, 0
-    addps   xmm7, xmm9                      /* ((r^2 - R^2) + n, ..) */
-    movaps  xmm5, xmm9
-    K_TAIL 4
-    K_STATUS 4
-    FUNC_END SYM(asm_planar_two_link_solve_circles_k_leg_dbl)
-
-/* K_FMA_TAIL (AVX2 + FMA3): xmm6 = (S, ..), xmm7 = (D, ..) broadcast,
- * xmm5 = (n, n), xmm0 = 0, xmm3 = base, xmm4 = u.
+/* K_FMA_TAIL (AVX2 + FMA3): xmm0 = (S, ..), xmm1 = (D, ..), xmm5 = (n, n),
+ * xmm4 = u; \base points at base.
  *   far = fma(S, S, -n), close = fnma(D, D, n), a = fma(D, S, n) * s:
  * S^2 and D^2 are never rounded on their own. Exact zeros come out +0, so
  * the sign bits are a valid "< 0" test. Stores use fused multiply-adds. */
-.macro K_FMA_TAIL nxmm
-    vmovaps xmm2, xmm6
-    vfmsub213ps xmm2, xmm6, xmm5            /* (far, ..) = S*S - n */
-    vmovaps xmm1, xmm5
-    vfnmadd231ps xmm1, xmm7, xmm7           /* (close, ..) = n - D*D */
-    vfmadd213ps xmm7, xmm6, xmm5            /* (D*S + n, ..) */
-    vunpcklps xmm6, xmm2, xmm1              /* (far, close, ..) */
-    vmovmskps r10d, xmm6
+.macro K_FMA_TAIL base, pos, neg
+    vmovaps xmm2, xmm0
+    vfmsub213ps xmm2, xmm0, xmm5            /* (far, ..) = S*S - n */
+    vmovaps xmm3, xmm5
+    vfnmadd231ps xmm3, xmm1, xmm1           /* (close, ..) = n - D*D */
+    vfmadd213ps xmm1, xmm0, xmm5            /* (D*S + n, ..) */
+    vunpcklps xmm0, xmm2, xmm3              /* (far, close, ..) */
+    vmovmskps r10d, xmm0
     test    r10d, 3
     jnz     8f
 
-    vmovaps xmm6, xmmword ptr [rip + half4]
-    vdivps  xmm6, xmm6, xmm5                /* (s, s) */
-    vmulps  xmm7, xmm7, xmm6                /* (a, a) */
-    vmulps  xmm2, xmm2, xmm6
-    vmulps  xmm1, xmm1, xmm6
-    vmulps  xmm2, xmm2, xmm1
+    vmovaps xmm0, xmmword ptr [rip + half4]
+    vdivps  xmm0, xmm0, xmm5                /* (s, s) */
+    vmulps  xmm1, xmm1, xmm0                /* (a, a) */
+    vmulps  xmm2, xmm2, xmm0
+    vmulps  xmm3, xmm3, xmm0
+    vmulps  xmm2, xmm2, xmm3
     vsqrtps xmm2, xmm2                      /* (h, h) */
-    vpermilps xmm6, xmm4, 0xE1
-    vxorps  xmm6, xmm6, xmmword ptr [rip + sign_x] /* perp(u) */
-    vfmadd213ps xmm7, xmm4, xmm3            /* m = a*u + base */
-    test    rsi, rsi
+    vpermilps xmm0, xmm4, 0xE1
+    vxorps  xmm0, xmm0, xmmword ptr [rip + sign_x] /* perp(u) */
+    vmovsd  xmm5, qword ptr [\base]
+    vfmadd213ps xmm1, xmm4, xmm5            /* m = a*u + base */
+    test    \pos, \pos
     jz      1f
-    vmovaps xmm0, xmm7
-    vfmadd231ps xmm0, xmm2, xmm6            /* m + h*perp(u) */
-    vmovlps qword ptr [rsi], xmm0
+    vmovaps xmm3, xmm1
+    vfmadd231ps xmm3, xmm2, xmm0            /* m + h*perp(u) */
+    vmovlps qword ptr [\pos], xmm3
 1:
-    test    rdx, rdx
+    test    \neg, \neg
     jz      2f
-    vfnmadd231ps xmm7, xmm2, xmm6           /* m - h*perp(u) */
-    vmovlps qword ptr [rdx], xmm7
+    vfnmadd231ps xmm1, xmm2, xmm0           /* m - h*perp(u) */
+    vmovlps qword ptr [\neg], xmm1
 2:
     xor     eax, eax
-    EPILOGUE \nxmm
+    ret
 .endm
 
 /* int asm_planar_two_link_solve_circles_k_fma(const Limb *, Vec2 *pos, Vec2 *neg)
  * Needs AVX2 + FMA3: callers check the CPU. */
-    FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_k_fma), 2
-    vmovsd  xmm1, qword ptr [rdi + 16]      /* (r, R, 0, 0) */
+    KFUNC SYM(asm_planar_two_link_solve_circles_k_fma)
+    vmovsd  xmm1, qword ptr [KA0 + 16]      /* (r, R, 0, 0) */
     vpermilps xmm2, xmm1, 0xE1              /* (R, r, 0, 0) */
-    vminss  xmm6, xmm1, xmm2                /* min(r, R) > 0 (see the k variant) */
-    vxorps  xmm0, xmm0, xmm0
-    vucomiss xmm6, xmm0
+    vminss  xmm0, xmm1, xmm2                /* min(r, R) > 0 (see the k variant) */
+    vxorps  xmm3, xmm3, xmm3
+    vucomiss xmm0, xmm3
     jbe     6f
-    vmovsd  xmm3, qword ptr [rdi]
-    vmovsd  xmm4, qword ptr [rdi + 8]
-    vsubps  xmm4, xmm4, xmm3                /* u */
+    vmovsd  xmm4, qword ptr [KA0 + 8]
+    vmovsd  xmm0, qword ptr [KA0]
+    vsubps  xmm4, xmm4, xmm0                /* u */
     vmulps  xmm5, xmm4, xmm4                /* n not fused, as elsewhere */
-    vpermilps xmm6, xmm5, 0xE1
-    vaddps  xmm5, xmm5, xmm6                /* (n, n) */
-    vaddps  xmm6, xmm1, xmm2                /* (S, S) */
-    vsubss  xmm7, xmm1, xmm2                /* D */
-    vbroadcastss xmm7, xmm7                 /* (D, ..) */
-    vaddss  xmm1, xmm6, xmm5
-    vmovss  xmm2, dword ptr [rip + flt_max]
-    vucomiss xmm2, xmm1
+    vpermilps xmm0, xmm5, 0xE1
+    vaddps  xmm5, xmm5, xmm0                /* (n, n) */
+    vaddps  xmm0, xmm1, xmm2                /* (S, S) */
+    vsubss  xmm1, xmm1, xmm2
+    vbroadcastss xmm1, xmm1                 /* (D, ..) */
+    vaddss  xmm2, xmm0, xmm5                /* S + n */
+    vmovss  xmm3, dword ptr [rip + flt_max]
+    vucomiss xmm3, xmm2
     jb      6f
-    vucomiss xmm5, xmm0
+    vucomiss xmm5, dword ptr [rip + zero]
     je      7f
-    K_FMA_TAIL 2
-    K_STATUS 2
-    FUNC_END SYM(asm_planar_two_link_solve_circles_k_fma)
+    K_FMA_TAIL KA0, KA1, KA2
+    K_STATUS
+    KFUNC_END SYM(asm_planar_two_link_solve_circles_k_fma)
 
 /* int asm_planar_two_link_solve_circles_k_leg_fma(const Leg *, const Vec2 *base,
  *     const Vec2 *end_effector, Vec2 *pos, Vec2 *neg)
  * Needs AVX2 + FMA3. Uses the leg's radii_sum and radii_diff (not its
  * rounded squares), so it is bit-identical to the k_fma variant. */
-    FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_k_leg_fma), 2, 5
-    cmp     byte ptr [rdi + 20], 0
+    KFUNC SYM(asm_planar_two_link_solve_circles_k_leg_fma)
+    LOAD_KA4
+    cmp     byte ptr [KA0 + 20], 0
     je      6f
-    vmovsd  xmm3, qword ptr [rsi]
-    vmovsd  xmm4, qword ptr [rdx]
-    vsubps  xmm4, xmm4, xmm3                /* u */
-    mov     rsi, rcx
-    mov     rdx, r8
+    vmovsd  xmm4, qword ptr [KA2]
+    vmovsd  xmm0, qword ptr [KA1]
+    vsubps  xmm4, xmm4, xmm0                /* u */
     vmulps  xmm5, xmm4, xmm4
-    vpermilps xmm6, xmm5, 0xE1
-    vaddps  xmm5, xmm5, xmm6                /* (n, n) */
-    vbroadcastss xmm6, dword ptr [rdi]      /* (S, ..) */
-    vbroadcastss xmm7, dword ptr [rdi + 16] /* (D, ..) */
-    vaddss  xmm1, xmm6, xmm5
-    vmovss  xmm2, dword ptr [rip + flt_max]
-    vucomiss xmm2, xmm1
+    vpermilps xmm0, xmm5, 0xE1
+    vaddps  xmm5, xmm5, xmm0                /* (n, n) */
+    vbroadcastss xmm0, dword ptr [KA0]      /* (S, ..) */
+    vbroadcastss xmm1, dword ptr [KA0 + 16] /* (D, ..) */
+    vaddss  xmm2, xmm0, xmm5                /* S + n */
+    vmovss  xmm3, dword ptr [rip + flt_max]
+    vucomiss xmm3, xmm2
     jb      6f
-    vxorps  xmm0, xmm0, xmm0
-    vucomiss xmm5, xmm0
+    vucomiss xmm5, dword ptr [rip + zero]
     je      7f
-    K_FMA_TAIL 2
-    K_STATUS 2
-    FUNC_END SYM(asm_planar_two_link_solve_circles_k_leg_fma)
+    K_FMA_TAIL KA1, KA3, KA4
+    K_STATUS
+    KFUNC_END SYM(asm_planar_two_link_solve_circles_k_leg_fma)
 
 #if defined(__ELF__)
     .section .note.GNU-stack, "", @progbits
