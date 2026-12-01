@@ -16,6 +16,11 @@ exe= libs=(-lm)
 if [[ "$target" == windows-* ]]; then exe=.exe libs=(-ldbghelp); fi
 winpath() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
 
+cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 -E 'model name|Hardware|CPU part' /proc/cpuinfo 2>/dev/null | cut -d: -f2- || true)
+cpu=$(echo "$cpu" | xargs)
+echo "CPU: ${cpu:-unknown}"
+[[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::notice title=cpu $target::${cpu:-unknown}"
+
 echo "== zig cross-built harness"
 chmod +x "$out/$target/harness$exe" 2>/dev/null || true
 "$out/$target/harness$exe" "$out/cases.bin" "$res/$target-zig.bin"

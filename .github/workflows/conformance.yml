@@ -182,8 +182,15 @@ jobs:
           for platform, (n, st, bits, diff) in summary.items():
               lines.append(f"{platform:24} {n:5} {st:12} {bits:17} {diff:12.3f}t")
           notice("summary", "\n".join(lines))
+          # GitHub keeps only 10 notices per step: besides the summary, publish
+          # just the cross-platform rows that differ (the full report is in the
+          # step summary and the report artifact).
           for title, body in sections.items():
-              notice(title, body.strip())
+              if title.startswith("B2."):
+                  rows = body.strip().splitlines()
+                  differing = [l for l in rows[1:] if re.search(r"\s(\d+)\s+(\d+)\s+[\d.]+t$", l)
+                               and re.search(r"\s(\d+)\s+(\d+)\s+[\d.]+t$", l).groups() != ("0", "0")]
+                  notice("cross-platform rows that differ", "\n".join(rows[:1] + differing))
           print("::notice title=result::" + text.strip().splitlines()[-1])
           PY
           exit "$status"
