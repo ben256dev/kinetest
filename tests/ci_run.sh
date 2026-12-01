@@ -39,6 +39,33 @@ fasm=()   # fasmg object from the build job (x86-64 targets)
     -DKINETEST_C3 -DKINETEST_ASM -DHARNESS_PLATFORM="\"$target-$(basename "${CC:-cc}")\"" \
     -I"$hdr" -o "$out/harness-native$exe" tests/harness.c "$asm" ${fasm[@]+"${fasm[@]}"} "$lib" "${libs[@]}"
 "$out/harness-native$exe" "$out/cases.bin" "$res/$target-native.bin"
+
+# Speed on this runner's real CPU (shared CI hardware: indicative only).
+# Median of 3 runs per row; one notice per platform.
+echo "== benchmark: native build, 20M iterations, median of 3 runs"
+"${CC:-cc}" -std=gnu11 -O3 -ffp-contract=off -Wall -Wextra -Wno-unused-function \
+    -DKINETEST_C3 -DKINETEST_ASM ${fasm[@]+"${fasm[@]}"} -I"$hdr" \
+    -o "$out/kinetest$exe" ik_speed_test.c "$asm" "$lib" "${libs[@]}"
+for run in 1 2 3; do "$out/kinetest$exe" 20000000 0 0 1.2 0.7 1 0.8; done > "$res/$target-bench.txt"
+awk -F': ' '{
+        label = $1
+        if (!(label in n)) order[++count] = label
+        match($0, /avg_ns=[0-9.]+/)
+        v[label, ++n[label]] = substr($0, RSTART + 7, RLENGTH - 7) + 0
+    }
+    END {
+        for (i = 1; i <= count; i++) {
+            l = order[i]; k = n[l]
+            for (a = 1; a <= k; a++) for (b = a + 1; b <= k; b++)
+                if (v[l, b] < v[l, a]) { t = v[l, a]; v[l, a] = v[l, b]; v[l, b] = t }
+            printf "%-26s %6.2f ns\n", l, v[l, int((k + 1) / 2)]
+        }
+    }' "$res/$target-bench.txt" | tee "$res/$target-bench-median.txt"
+if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+    body=$(echo "CPU: ${cpu:-unknown}"; cat "$res/$target-bench-median.txt")
+    body=${body//'%'/'%25'}
+    echo "::notice title=bench $target::${body//$'\n'/'%0A'}"
+fi
 fi
 
 if [[ -n "${GODOT:-}" ]]; then
