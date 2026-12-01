@@ -62,9 +62,12 @@ awk -F': ' '{
         }
     }' "$res/$target-bench.txt" | tee "$res/$target-bench-median.txt"
 if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+    # Patterns and replacements in variables: bash 3.2 (macOS) keeps the
+    # quotes of a quoted replacement literally.
     body=$(echo "CPU: ${cpu:-unknown}"; cat "$res/$target-bench-median.txt")
-    body=${body//'%'/'%25'}
-    echo "::notice title=bench $target::${body//$'\n'/'%0A'}"
+    pct='%' pct_esc='%25' nl=$'\n' nl_esc='%0A'
+    body=${body//$pct/$pct_esc}
+    echo "::notice title=bench $target::${body//$nl/$nl_esc}"
 fi
 fi
 

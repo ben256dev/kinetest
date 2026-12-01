@@ -161,17 +161,19 @@ SYM(asm_planar_two_link_solve_circles_fma):
     FUNC_SIZE(SYM(asm_planar_two_link_solve_circles_fma))
 
 
-/* ==== Factored-K solvers (same math and layout as asm/ik_x86_64.S) =====
+/* ==== Factored-K solvers (same math as asm/ik_x86_64.S) ================
  *   S = r + R, D = r - R, n = |u|^2, far = S^2 - n, close = n - D^2
  *   s = 0.5 / n, a = (D*S + n) s, h = sqrt((far s)(close s))
  *   midjoint = (base + a u) +- h perp(u)
- * Values stay broadcast in both lanes, so nothing between the fdiv and the
- * stores is a permute. The plain variants match the C/C3 solvers bit for
- * bit; the fma variants match the x86-64 AVX2 + FMA3 ones. */
+ * Unlike x86-64, the core is scalar: arm64 multiplies a vector by one lane
+ * (fmul v.2s, v.2s, v.s[0]), so nothing needs broadcasting, and scalar
+ * fdiv/fsqrt and fcmp branches are cheaper than their vector forms (a
+ * broadcast-lane version of this file measured ~0.4 ns slower than C3 on
+ * Neoverse). The plain variants match the C/C3 solvers bit for bit; the
+ * fma variants match the x86-64 AVX2 + FMA3 ones. */
 
-/* K_STATUS: failure exits off the hot path: 6 invalid, 7 zero distance,
- * 8 a negative factor (w10 bit 31 = far's sign: set = too far). */
-.macro K_STATUS
+/* K_FAIL: status exits. */
+.macro K_FAIL
 6:
     mov     w0, #1
     ret
@@ -180,125 +182,108 @@ SYM(asm_planar_two_link_solve_circles_fma):
     ret
 8:
     mov     w0, #3
-    tbnz    w10, #31, 9f
-    mov     w0, #4
+    ret
 9:
+    mov     w0, #4
     ret
 .endm
 
-/* K_FLT_MAX: s16 = FLT_MAX. */
-.macro K_FLT_MAX
-    movz    w9, #0xffff
-    movk    w9, #0x7f7f, lsl #16
-    fmov    s16, w9
+/* K_CHECK_N: s5 = n, s6 = S (float), s16/s17 scratch. Status 1 if S + n is
+ * not <= FLT_MAX (inf/NaN length, n inf/NaN), 2 if n == 0. */
+.macro K_CHECK_N
+    fadd    s16, s6, s5
+    mov     w9, #0x7f7fffff
+    fmov    s17, w9
+    fcmp    s16, s17
+    b.hi    6f                          /* > FLT_MAX or unordered */
+    fcmp    s5, #0.0
+    b.eq    7f
 .endm
 
-/* K_SIGNS: v2 = (far, ..), v6 = (close, ..) float: branch to 8 if either is
- * negative (exact zeros are +0). */
-.macro K_SIGNS
-    fmov    w10, s2
-    fmov    w11, s6
-    orr     w11, w11, w10
-    tbnz    w11, #31, 8f
-.endm
-
-/* K_N: v4 = u -> v5 = (n, n), n = ux^2 + uy^2 (bit-equal lanes). */
-.macro K_N
-    fmul    v5.2s, v4.2s, v4.2s
-    rev64   v6.2s, v5.2s
-    fadd    v5.2s, v5.2s, v6.2s
-.endm
-
-/* K_ND: v4 = u -> v5 = (nd, nd) double (exact products), v16 = (n, n) float. */
-.macro K_ND
-    fcvtl   v5.2d, v4.2s
-    fmul    v5.2d, v5.2d, v5.2d
-    ext     v6.16b, v5.16b, v5.16b, #8
-    fadd    v5.2d, v5.2d, v6.2d
-    fcvtn   v16.2s, v5.2d
-.endm
-
-/* K_PERP: v4 = u -> v17 = perp(u) = (-uy, ux). */
-.macro K_PERP
-    rev64   v17.2s, v4.2s
-    fneg    v18.2s, v17.2s
-    mov     v17.s[0], v18.s[0]
-.endm
-
-/* K_TAIL: v2 = (far, ..), v6 = (close, ..), v5 = (n, n), v7 = (D*S + n, ..),
- * v3 = base, v4 = u; x1 pos, x2 neg (NULL skips). Returns 0. */
-.macro K_TAIL
-    fmov    v16.2s, #0.5
-    fdiv    v16.2s, v16.2s, v5.2s       /* (s, s) */
-    fmul    v7.2s, v7.2s, v16.2s        /* (a, a) */
-    fmul    v2.2s, v2.2s, v16.2s
-    fmul    v6.2s, v6.2s, v16.2s
-    fmul    v2.2s, v2.2s, v6.2s
-    fsqrt   v2.2s, v2.2s                /* (h, h) */
-    fmul    v7.2s, v7.2s, v4.2s
-    fadd    v7.2s, v7.2s, v3.2s         /* m = base + a*u */
-    K_PERP
-    fmul    v17.2s, v17.2s, v2.2s       /* h * perp(u) */
+/* K_STORE: s7 = a, s16 = h, v3 = base, v4 = u; x1 pos, x2 neg. Plain
+ * multiply-then-add, as in C. Returns 0. */
+.macro K_STORE
+    fneg    v18.2s, v4.2s
+    ext     v18.8b, v18.8b, v4.8b, #4   /* perp(u) = (-uy, ux) */
+    fmul    v19.2s, v4.2s, v7.s[0]
+    fadd    v19.2s, v19.2s, v3.2s       /* m = base + a*u */
+    fmul    v18.2s, v18.2s, v16.s[0]    /* h * perp(u) */
     cbz     x1, 1f
-    fadd    v18.2s, v7.2s, v17.2s
-    str     d18, [x1]
+    fadd    v20.2s, v19.2s, v18.2s
+    str     d20, [x1]
 1:
     cbz     x2, 2f
-    fsub    v19.2s, v7.2s, v17.2s
+    fsub    v19.2s, v19.2s, v18.2s
     str     d19, [x2]
 2:
     mov     w0, #0
     ret
 .endm
 
-/* K_FMA_TAIL: v6 = (S, ..), v7 = (D, ..), v5 = (n, n), v3 = base, v4 = u.
- * far = S*S - n, close = n - D*D, a = (D*S + n) s, each fused. */
-.macro K_FMA_TAIL
-    fneg    v2.2s, v5.2s
-    fmla    v2.2s, v6.2s, v6.2s         /* (far, ..) */
-    mov     v1.8b, v5.8b
-    fmls    v1.2s, v7.2s, v7.2s         /* (close, ..) */
-    mov     v20.8b, v5.8b
-    fmla    v20.2s, v7.2s, v6.2s        /* (D*S + n, ..) */
-    fmov    w10, s2
-    fmov    w11, s1
-    orr     w11, w11, w10
-    tbnz    w11, #31, 8f
+/* K_SOLVE: s16 = far, s17 = close (both >= 0), s5 = n, s7 = D*S + n.
+ * Leaves s7 = a, s16 = h. */
+.macro K_SOLVE
+    fmov    s18, #0.5
+    fdiv    s18, s18, s5                /* s */
+    fmul    s7, s7, s18                 /* a */
+    fmul    s16, s16, s18
+    fmul    s17, s17, s18
+    fmul    s16, s16, s17
+    fsqrt   s16, s16                    /* h */
+.endm
 
-    fmov    v16.2s, #0.5
-    fdiv    v16.2s, v16.2s, v5.2s       /* (s, s) */
-    fmul    v20.2s, v20.2s, v16.2s      /* (a, a) */
-    fmul    v2.2s, v2.2s, v16.2s
-    fmul    v1.2s, v1.2s, v16.2s
-    fmul    v2.2s, v2.2s, v1.2s
-    fsqrt   v2.2s, v2.2s                /* (h, h) */
-    mov     v7.8b, v3.8b
-    fmla    v7.2s, v20.2s, v4.2s        /* m = base + a*u */
-    K_PERP
+/* K_FMA: s6 = S, s7 = D, s5 = n -> far/close (fused, sign-checked), then
+ * a and h, then fused stores; returns 0. */
+.macro K_FMA
+    fnmsub  s16, s6, s6, s5             /* far = S*S - n, one rounding */
+    fcmp    s16, #0.0
+    b.mi    8f
+    fmsub   s17, s7, s7, s5             /* close = n - D*D */
+    fcmp    s17, #0.0
+    b.mi    9f
+    fmadd   s7, s7, s6, s5              /* D*S + n */
+    K_SOLVE
+    fneg    v18.2s, v4.2s
+    ext     v18.8b, v18.8b, v4.8b, #4   /* perp(u) */
+    mov     v19.8b, v3.8b
+    fmla    v19.2s, v4.2s, v7.s[0]      /* m = base + a*u, fused */
     cbz     x1, 1f
-    mov     v18.8b, v7.8b
-    fmla    v18.2s, v2.2s, v17.2s       /* m + h*perp(u) */
-    str     d18, [x1]
+    mov     v20.8b, v19.8b
+    fmla    v20.2s, v18.2s, v16.s[0]    /* m + h*perp(u) */
+    str     d20, [x1]
 1:
     cbz     x2, 2f
-    fmls    v7.2s, v2.2s, v17.2s        /* m - h*perp(u) */
-    str     d7, [x2]
+    fmls    v19.2s, v18.2s, v16.s[0]    /* m - h*perp(u) */
+    str     d19, [x2]
 2:
     mov     w0, #0
     ret
 .endm
 
-/* K_PROLOGUE: limb in x0 -> v1 = (r, R), v2 = (R, r), v3 = base, v4 = u.
- * Rejects r or R <= 0; fmin propagates NaN, and fcmp with NaN takes b.le. */
-.macro K_PROLOGUE
-    ldr     d1, [x0, #16]               /* (r, R) */
-    rev64   v2.2s, v1.2s                /* (R, r) */
+/* K_LIMB: x0 = Limb -> s1 = r, s2 = R (status 1 unless both > 0: fmin
+ * propagates NaN and fcmp-unordered takes b.le), v3 = base, v4 = u,
+ * s5 = n (= ux^2 + uy^2, faddp adds lane 0 + lane 1). */
+.macro K_LIMB
+    ldp     s1, s2, [x0, #16]           /* r, R */
     fmin    s6, s1, s2
     fcmp    s6, #0.0
     b.le    6f
-    ldr     d3, [x0]                    /* base */
-    ldr     d4, [x0, #8]
+    ldp     d3, d4, [x0]                /* base, end effector */
     fsub    v4.2s, v4.2s, v3.2s         /* u */
+    fmul    v5.2s, v4.2s, v4.2s
+    faddp   s5, v5.2s                   /* n */
+.endm
+
+/* K_LEG_UV: x1 base, x2 end -> v3 = base, v4 = u, s5 = n; then x1 = pos,
+ * x2 = neg (from x3, x4). */
+.macro K_LEG_UV
+    ldr     d3, [x1]
+    ldr     d4, [x2]
+    fsub    v4.2s, v4.2s, v3.2s
+    mov     x1, x3
+    mov     x2, x4
+    fmul    v5.2s, v4.2s, v4.2s
+    faddp   s5, v5.2s
 .endm
 
 /* int asm_planar_two_link_solve_circles_k(const Limb *, Vec2 *pos, Vec2 *neg) */
@@ -306,68 +291,63 @@ SYM(asm_planar_two_link_solve_circles_fma):
     FUNC_TYPE(SYM(asm_planar_two_link_solve_circles_k))
     .p2align 4
 SYM(asm_planar_two_link_solve_circles_k):
-    K_PROLOGUE
-    K_N
-    fadd    v6.2s, v1.2s, v2.2s         /* (S, S) */
-    fsub    v1.2s, v1.2s, v2.2s         /* (D, -D) */
-    fadd    s7, s6, s5                  /* S + n */
-    K_FLT_MAX
-    fcmp    s7, s16
-    b.hi    6f                          /* > FLT_MAX or NaN: 1 */
-    fcmp    s5, #0.0
-    b.eq    7f
-    fmul    s7, s1, s6                  /* D*S */
-    dup     v7.2s, v7.s[0]
-    fadd    v7.2s, v7.2s, v5.2s         /* (D*S + n, ..) */
-    fmul    v2.2s, v6.2s, v6.2s         /* (S^2, ..) */
-    fmul    v1.2s, v1.2s, v1.2s         /* (D^2, ..) */
-    fsub    v2.2s, v2.2s, v5.2s         /* (far, ..) */
-    fsub    v6.2s, v5.2s, v1.2s         /* (close, ..) */
-    K_SIGNS
-    K_TAIL
-    K_STATUS
+    K_LIMB
+    fadd    s6, s1, s2                  /* S */
+    fsub    s7, s1, s2                  /* D */
+    K_CHECK_N
+    fmul    s16, s6, s6
+    fsub    s16, s16, s5                /* far */
+    fcmp    s16, #0.0
+    b.mi    8f
+    fmul    s17, s7, s7
+    fsub    s17, s5, s17                /* close */
+    fcmp    s17, #0.0
+    b.mi    9f
+    fmul    s7, s7, s6
+    fadd    s7, s7, s5                  /* D*S + n */
+    K_SOLVE
+    K_STORE
+    K_FAIL
     FUNC_SIZE(SYM(asm_planar_two_link_solve_circles_k))
 
-/* int asm_planar_two_link_solve_circles_k_dbl(const Limb *, Vec2 *pos, Vec2 *neg) */
+/* int asm_planar_two_link_solve_circles_k_dbl(const Limb *, Vec2 *pos, Vec2 *neg)
+ * far and close in double (exact products and r +- R, one rounding each). */
     .globl  SYM(asm_planar_two_link_solve_circles_k_dbl)
     FUNC_TYPE(SYM(asm_planar_two_link_solve_circles_k_dbl))
     .p2align 4
 SYM(asm_planar_two_link_solve_circles_k_dbl):
-    K_PROLOGUE
-    K_ND                                /* v5 = (nd, nd), v16 = (n, n) */
-    fadd    v21.2s, v1.2s, v2.2s        /* (S, S) float */
-    fsub    v22.2s, v1.2s, v2.2s        /* D float */
-    fadd    s7, s21, s16
-    movz    w9, #0xffff
-    movk    w9, #0x7f7f, lsl #16
-    fmov    s23, w9
-    fcmp    s7, s23
-    b.hi    6f
-    fcmp    s16, #0.0
-    b.eq    7f
-    fcvtl   v17.2d, v1.2s               /* (r, R) double */
-    ext     v18.16b, v17.16b, v17.16b, #8 /* (R, r) */
-    fadd    v19.2d, v17.2d, v18.2d      /* (S, S) exact */
-    fsub    v17.2d, v17.2d, v18.2d      /* (D, -D) exact */
-    zip1    v19.2d, v19.2d, v17.2d      /* (S, D) */
-    fmul    v19.2d, v19.2d, v19.2d      /* (S^2, D^2) exact */
-    mov     v20.16b, v5.16b
-    mov     v20.d[0], v19.d[0]          /* (S^2, nd) */
-    mov     v19.d[0], v5.d[0]           /* (nd, D^2) */
-    fsub    v20.2d, v20.2d, v19.2d      /* (far, close) double */
-    mov     w10, v20.s[1]               /* far's high word (sign bit 31) */
-    mov     w11, v20.s[3]               /* close's high word */
-    orr     w11, w11, w10
-    tbnz    w11, #31, 8f
-    fcvtn   v20.2s, v20.2d              /* (far, close) float */
-    dup     v2.2s, v20.s[0]
-    dup     v6.2s, v20.s[1]
-    fmul    s22, s22, s21               /* D*S float */
-    dup     v7.2s, v22.s[0]
-    fadd    v7.2s, v7.2s, v16.2s        /* (D*S + n, ..) */
-    mov     v5.8b, v16.8b               /* (n, n) float */
-    K_TAIL
-    K_STATUS
+    ldp     s1, s2, [x0, #16]
+    fmin    s6, s1, s2
+    fcmp    s6, #0.0
+    b.le    6f
+    ldp     d3, d4, [x0]
+    fsub    v4.2s, v4.2s, v3.2s         /* u */
+    fcvtl   v21.2d, v4.2s
+    fmul    v21.2d, v21.2d, v21.2d
+    faddp   d21, v21.2d                 /* nd */
+    fcvt    s5, d21                     /* n = (float)nd */
+    fadd    s6, s1, s2                  /* S float */
+    fsub    s7, s1, s2                  /* D float */
+    K_CHECK_N
+    fcvt    d22, s1
+    fcvt    d23, s2
+    fadd    d24, d22, d23               /* S exact */
+    fsub    d25, d22, d23               /* D exact */
+    fmul    d24, d24, d24
+    fsub    d24, d24, d21               /* far */
+    fcmp    d24, #0.0
+    b.mi    8f
+    fmul    d25, d25, d25
+    fsub    d25, d21, d25               /* close */
+    fcmp    d25, #0.0
+    b.mi    9f
+    fcvt    s16, d24
+    fcvt    s17, d25
+    fmul    s7, s7, s6
+    fadd    s7, s7, s5                  /* D*S + n (float) */
+    K_SOLVE
+    K_STORE
+    K_FAIL
     FUNC_SIZE(SYM(asm_planar_two_link_solve_circles_k_dbl))
 
 /* int asm_planar_two_link_solve_circles_k_leg(const Leg *, const Vec2 *base,
@@ -379,30 +359,21 @@ SYM(asm_planar_two_link_solve_circles_k_dbl):
 SYM(asm_planar_two_link_solve_circles_k_leg):
     ldrb    w9, [x0, #20]
     cbz     w9, 6f
-    ldr     d3, [x1]                    /* base */
-    ldr     d4, [x2]
-    fsub    v4.2s, v4.2s, v3.2s         /* u */
-    mov     x1, x3                      /* pos */
-    mov     x2, x4                      /* neg */
-    K_N
-    ldr     s7, [x0]
-    fadd    s7, s7, s5                  /* S + n */
-    K_FLT_MAX
-    fcmp    s7, s16
-    b.hi    6f
-    fcmp    s5, #0.0
-    b.eq    7f
-    ldr     d1, [x0, #4]                /* (S^2, D^2) */
-    dup     v2.2s, v1.s[0]
-    dup     v1.2s, v1.s[1]
-    fsub    v2.2s, v2.2s, v5.2s         /* (far, ..) */
-    fsub    v6.2s, v5.2s, v1.2s         /* (close, ..) */
+    K_LEG_UV
+    ldr     s6, [x0]                    /* S */
+    K_CHECK_N
+    ldp     s16, s17, [x0, #4]          /* S^2, D^2 */
+    fsub    s16, s16, s5                /* far */
+    fcmp    s16, #0.0
+    b.mi    8f
+    fsub    s17, s5, s17                /* close */
+    fcmp    s17, #0.0
+    b.mi    9f
     ldr     s7, [x0, #12]
-    dup     v7.2s, v7.s[0]
-    fadd    v7.2s, v7.2s, v5.2s         /* ((r^2 - R^2) + n, ..) */
-    K_SIGNS
-    K_TAIL
-    K_STATUS
+    fadd    s7, s7, s5                  /* (r^2 - R^2) + n */
+    K_SOLVE
+    K_STORE
+    K_FAIL
     FUNC_SIZE(SYM(asm_planar_two_link_solve_circles_k_leg))
 
 /* int asm_planar_two_link_solve_circles_k_leg_dbl(const LegDbl *, const Vec2 *base,
@@ -419,34 +390,26 @@ SYM(asm_planar_two_link_solve_circles_k_leg_dbl):
     fsub    v4.2s, v4.2s, v3.2s         /* u */
     mov     x1, x3
     mov     x2, x4
-    K_ND                                /* v5 = (nd, nd), v16 = (n, n) */
-    ldr     s7, [x0, #16]
-    fadd    s7, s7, s16                 /* S + n */
-    movz    w9, #0xffff
-    movk    w9, #0x7f7f, lsl #16
-    fmov    s23, w9
-    fcmp    s7, s23
-    b.hi    6f
-    fcmp    s16, #0.0
-    b.eq    7f
-    ldr     q19, [x0]                   /* (S^2, D^2) double */
-    mov     v20.16b, v5.16b
-    mov     v20.d[0], v19.d[0]          /* (S^2, nd) */
-    mov     v19.d[0], v5.d[0]           /* (nd, D^2) */
-    fsub    v20.2d, v20.2d, v19.2d      /* (far, close) */
-    mov     w10, v20.s[1]               /* far's high word (sign bit 31) */
-    mov     w11, v20.s[3]               /* close's high word */
-    orr     w11, w11, w10
-    tbnz    w11, #31, 8f
-    fcvtn   v20.2s, v20.2d
-    dup     v2.2s, v20.s[0]
-    dup     v6.2s, v20.s[1]
+    fcvtl   v21.2d, v4.2s
+    fmul    v21.2d, v21.2d, v21.2d
+    faddp   d21, v21.2d                 /* nd */
+    fcvt    s5, d21                     /* n */
+    ldr     s6, [x0, #16]               /* S */
+    K_CHECK_N
+    ldp     d24, d25, [x0]              /* S^2, D^2 */
+    fsub    d24, d24, d21               /* far */
+    fcmp    d24, #0.0
+    b.mi    8f
+    fsub    d25, d21, d25               /* close */
+    fcmp    d25, #0.0
+    b.mi    9f
+    fcvt    s16, d24
+    fcvt    s17, d25
     ldr     s7, [x0, #20]
-    dup     v7.2s, v7.s[0]
-    fadd    v7.2s, v7.2s, v16.2s        /* ((r^2 - R^2) + n, ..) */
-    mov     v5.8b, v16.8b
-    K_TAIL
-    K_STATUS
+    fadd    s7, s7, s5                  /* (r^2 - R^2) + n */
+    K_SOLVE
+    K_STORE
+    K_FAIL
     FUNC_SIZE(SYM(asm_planar_two_link_solve_circles_k_leg_dbl))
 
 /* int asm_planar_two_link_solve_circles_k_fma(const Limb *, Vec2 *pos, Vec2 *neg) */
@@ -454,19 +417,12 @@ SYM(asm_planar_two_link_solve_circles_k_leg_dbl):
     FUNC_TYPE(SYM(asm_planar_two_link_solve_circles_k_fma))
     .p2align 4
 SYM(asm_planar_two_link_solve_circles_k_fma):
-    K_PROLOGUE
-    K_N
-    fadd    v6.2s, v1.2s, v2.2s         /* (S, S) */
-    fsub    s7, s1, s2
-    dup     v7.2s, v7.s[0]              /* (D, D) */
-    fadd    s1, s6, s5                  /* S + n */
-    K_FLT_MAX
-    fcmp    s1, s16
-    b.hi    6f
-    fcmp    s5, #0.0
-    b.eq    7f
-    K_FMA_TAIL
-    K_STATUS
+    K_LIMB
+    fadd    s6, s1, s2                  /* S */
+    fsub    s7, s1, s2                  /* D */
+    K_CHECK_N
+    K_FMA
+    K_FAIL
     FUNC_SIZE(SYM(asm_planar_two_link_solve_circles_k_fma))
 
 /* int asm_planar_two_link_solve_circles_k_leg_fma(const Leg *, const Vec2 *base,
@@ -478,23 +434,12 @@ SYM(asm_planar_two_link_solve_circles_k_fma):
 SYM(asm_planar_two_link_solve_circles_k_leg_fma):
     ldrb    w9, [x0, #20]
     cbz     w9, 6f
-    ldr     d3, [x1]
-    ldr     d4, [x2]
-    fsub    v4.2s, v4.2s, v3.2s         /* u */
-    mov     x1, x3
-    mov     x2, x4
-    K_N
-    ld1r    {v6.2s}, [x0]               /* (S, S) */
-    add     x9, x0, #16
-    ld1r    {v7.2s}, [x9]               /* (D, D) */
-    fadd    s1, s6, s5                  /* S + n */
-    K_FLT_MAX
-    fcmp    s1, s16
-    b.hi    6f
-    fcmp    s5, #0.0
-    b.eq    7f
-    K_FMA_TAIL
-    K_STATUS
+    K_LEG_UV
+    ldr     s6, [x0]                    /* S */
+    ldr     s7, [x0, #16]               /* D */
+    K_CHECK_N
+    K_FMA
+    K_FAIL
     FUNC_SIZE(SYM(asm_planar_two_link_solve_circles_k_leg_fma))
 
 #if defined(__ELF__)
