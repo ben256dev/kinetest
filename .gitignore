@@ -7,3 +7,15 @@ godot/builds/
 # Generated native extension API, objects, and platform binaries
 godot/native/generated/
 godot/native/bin/
+
+# C3 static library build outputs
+c3/headers/
+c3/limb.a
+
+# Assembly build outputs
+asm/*.o
+asm_check
+
+# Conformance suite outputs (cases, harness builds, results)
+tests/out/
+__pycache__/

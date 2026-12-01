@@ -20,8 +20,117 @@ To attempt to lessen this overhead, I tasked OpenAI's Codex with making my C cod
 ## Building C Test
 
 ```bash
-cc -o kinetest ik_speed_test.c -lm -O3 -Wall -Wextra
+cc -o kinetest ik_speed_test.c -lm -O3 -ffp-contract=off -Wall -Wextra
 ```
+
+`-ffp-contract=off` stops the compiler from fusing `a*b + c` into a single FMA
+instruction. It changes nothing on x86-64 without `-march` flags, but GCC and clang do it
+by default on arm64, which makes C results round differently from every other platform.
+
+### With the C3 solvers
+
+[`c3/ik.c3`](c3/ik.c3) is a C3 port of the same two solvers. Build it as a static
+library with [c3c](https://c3-lang.org), then link it in with `KINETEST_C3` to add
+`c3 cosines` and `c3 circles` rows to the output (headers path shown for Linux x86_64):
+
+```bash
+(cd c3 && c3c static-lib ik.c3 -O3 -o limb)
+cc -o kinetest ik_speed_test.c -DKINETEST_C3 -Ic3/headers/linux-x64 c3/limb.a -lm -O3 -ffp-contract=off -Wall -Wextra
+```
+
+### With the hand-written assembly solvers
+
+[`asm/ik_x86_64.S`](asm/ik_x86_64.S) and [`asm/ik_aarch64.S`](asm/ik_aarch64.S) have
+hand-written circle-intersection solvers that use the C3 `Limb` struct, so C and C3 can
+both call them. They build for Linux, Windows (Microsoft x64 ABI, with SEH unwind info)
+and macOS from the same files. Like the C and C3 circles solvers, they never compute
+`d = sqrt(n)`. Scaling `u` by `a = x/d` and `h = y/d` instead of normalizing it leaves
+one divide and one square root:
+`a = ((r − R)(r + R) + n) / 2n`, `h = sqrt(r²/n − a²)`, `midjoint = base + a·u + h·perp(u)`.
+(`(r − R)(r + R)` rather than `r² − R²` keeps a small `n` from being rounded away when
+the lengths are close.)
+
+- `asm circles`: SSE2 on x86-64, plain `fmul`/`fadd` on arm64
+- `asm circles fast` (x86-64 only): `rcpss`/`rsqrtss` + one Newton step instead of divide/sqrt
+- `asm circles fma`: AVX2 + FMA3 on x86-64 (only run if the CPU supports it); FMA is
+  baseline on arm64
+
+Building this needs the C3 library from above (use `asm/ik_aarch64.S` on arm64):
+
+```bash
+cc -o kinetest ik_speed_test.c asm/ik_x86_64.S -DKINETEST_C3 -DKINETEST_ASM -Ic3/headers/linux-x64 c3/limb.a -lm -O3 -ffp-contract=off -Wall -Wextra
+```
+
+To call the asm from C3 and check its accuracy against a double-precision reference
+(x86-64):
+
+```bash
+cc -c asm/ik_x86_64.S -o asm/ik_x86_64.o
+c3c compile c3/ik.c3 c3/asm_check.c3 asm/ik_x86_64.o -O3 -o asm_check && ./asm_check
+```
+
+Circles timings on an i7-1260P P-core (`taskset -c 0`, 40M iterations, GCC 14 `-O3`):
+
+| circles (C) | c3 circles | asm circles | asm circles fast | asm circles fma |
+| ----------- | ---------- | ----------- | ---------------- | --------------- |
+| 4.2 ns      | 3.3 ns     | 3.3 ns      | 4.6 ns           | 2.8 ns          |
+
+With the rewrite, C3 matches the SSE2 asm. GCC's C stays slower because of its codegen, not
+the math: built with clang, the same C runs at about 2.9 ns. The NaN/inf checks required by
+the reachability rules below cost about 0.2 ns in C3 and the asm, and nothing measurable in
+GCC's C.
+
+`asm circles fast` loses because this benchmark measures throughput, and `divss`/`sqrtss`
+issue every few cycles on modern CPUs. The approximation plus Newton steps just add
+instructions. It is also less accurate when the limb is fully stretched.
+
+## Reachability rules
+
+Every implementation (C, C3, asm, Godot's native C and GDScript) returns the same status,
+checked in this order:
+
+| status | name | when |
+| ------ | ---- | ---- |
+| 1 | invalid | a length is not a positive finite number (zero, negative, NaN, inf), or `\|u\|²` is not finite in float32 (NaN/inf coordinates, overflow) |
+| 2 | zero distance | `\|u\|² == 0` |
+| 3 | too far | `\|u\|² > (r + R)²` |
+| 4 | too close | `\|u\|² < (r − R)²` |
+| 0 | reachable | otherwise |
+
+Inputs whose squares overflow or underflow float32 (lengths above ~1e19, or a limb ~1e19×
+longer than the base-to-target distance) are outside the specified range.
+
+## Conformance suite
+
+[`tests/`](tests) runs ~278,000 limbs through every implementation and checks them
+against **exact** geometry: the ground truth is computed from the exact rational value of
+each float32 input, not with more floating point. The cases cover random limbs at
+every scale, exact reach boundaries nudged by single ulps, equal lengths, zero and
+near-zero distances, invalid and non-finite inputs, float32 overflow/underflow, axis and
+quadrant directions, and limbs far from the origin.
+
+```bash
+tests/run.sh          # host: C, C3, asm, Godot C, GDScript and NativeIK (needs c3c, godot4)
+```
+
+The report has three parts: **A** correctness (status vs exact geometry; a status may only
+differ inside a provable rounding band around a threshold; pose error vs a tolerance
+derived from float32 rounding), **B** agreement (with the original `c circles`, and bit
+for bit across platforms and compilers), and **C** behavior on inputs outside the
+specified range. It exits non-zero if part A fails.
+
+`tests/emulate.sh` (after `tests/run.sh`) runs the suite on arm64 Linux under qemu-user
+and on Windows under wine, with Godot for Windows too if `GODOT_WIN` points at its console
+executable. Results: every implementation gives the same status on every platform; the
+circles solvers, GDScript and the native extension give bit-identical poses on x86-64
+Linux, arm64 Linux and Windows (apart from NaN sign bits in the unspecified range); and
+cosines differs only in the last bits, from each platform's `acosf`/`atan2f`/`cosf`/`sinf`.
+
+`tests/cross_build.sh <target>` cross-compiles the harness with zig for `linux-x86_64`,
+`linux-aarch64`, `windows-x86_64`, `windows-aarch64`, `macos-x86_64` and `macos-aarch64`.
+[`.github/workflows/conformance.yml`](.github/workflows/conformance.yml) runs the suite on
+real Linux, Windows and macOS runners (x86-64 and arm64), each with the zig build, the
+platform's own compiler, and Godot, and checks all results together.
 
 ## Kinetest Usage
 
