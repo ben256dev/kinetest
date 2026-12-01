@@ -4,5 +4,9 @@ compatibility_minimum = "4.2"
 reloadable = false
 
 [libraries]
-linux.debug.x86_64 = "res://native/bin/libkinetest.so"
-linux.release.x86_64 = "res://native/bin/libkinetest.so"
+linux.x86_64 = "res://native/bin/libkinetest.linux.x86_64.so"
+linux.arm64 = "res://native/bin/libkinetest.linux.arm64.so"
+macos.x86_64 = "res://native/bin/libkinetest.macos.x86_64.dylib"
+macos.arm64 = "res://native/bin/libkinetest.macos.arm64.dylib"
+windows.x86_64 = "res://native/bin/kinetest.windows.x86_64.dll"
+windows.arm64 = "res://native/bin/kinetest.windows.arm64.dll"
