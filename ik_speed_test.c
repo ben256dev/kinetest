@@ -50,10 +50,10 @@ static void usage(const char *prog) {
     fprintf(stderr, "usage: %s [--json] iterations base.x base.y end_effector.x end_effector.y r R\n", prog);
 }
 
+/* Input only: the solvers never write to it. */
 typedef struct planar_two_link_limb {
     vec2  base;
     vec2  end_effector;
-    vec2  midjoint;
     float r;
     float R;
 } planar_two_link_limb;
@@ -61,26 +61,23 @@ typedef struct planar_two_link_limb {
 typedef struct reachability_values {
     vec2 u;
     float n;
-    int reachability;
 } reachability_values;
 
-/* RETURN VALUES:
- *     0 success
+/* RETURN VALUES (all solvers):
+ *     0 reachable
  *     1 invalid: a length is not a positive finite number, or |u|^2 is not
  *       finite (NaN/inf coordinates, or float32 overflow)
  *     2 zero distance
  *     3 end effector too far to reach
  *     4 end effector too close to reach
  */
-int check_reachability(const planar_two_link_limb *limb, reachability_values *reachability) {
-    if (reachability == NULL)
-        die("reachability == NULL");
+int check_reachability(const planar_two_link_limb *limb, reachability_values *values) {
+    if (values == NULL)
+        die("values == NULL");
 
     /* Written as !(x > 0) so NaN lengths fail too. */
-    if (!(limb->r > 0.0f && limb->R > 0.0f)) {
-        reachability->reachability = 1;
+    if (!(limb->r > 0.0f && limb->R > 0.0f))
         return 1;
-    }
 
     const vec2 u = { limb->end_effector.x - limb->base.x, limb->end_effector.y - limb->base.y };
     const float n = u.x * u.x + u.y * u.y;
@@ -88,36 +85,34 @@ int check_reachability(const planar_two_link_limb *limb, reachability_values *re
     /* One check for an infinite length and a NaN/inf/overflowing |u|^2: with
      * both lengths > 0, r + R + n is finite exactly when all three are. */
     const float radii_sum = limb->r + limb->R;
-    if (!(radii_sum + n <= FLT_MAX)) {
-        reachability->reachability = 1;
+    if (!(radii_sum + n <= FLT_MAX))
         return 1;
-    }
 
-    if (n == 0.0f) {
-        reachability->reachability = 2;
+    if (n == 0.0f)
         return 2;
-    }
 
-    if (n > radii_sum * radii_sum) {
-        reachability->reachability = 3;
+    if (n > radii_sum * radii_sum)
         return 3;
-    }
 
     const float radii_diff = fabsf(limb->r - limb->R);
-    if (n < radii_diff * radii_diff) {
-        reachability->reachability = 4;
+    if (n < radii_diff * radii_diff)
         return 4;
-    }
 
-    reachability->u = u;
-    reachability->n = n;
-    reachability->reachability = 0;
+    values->u = u;
+    values->n = n;
     return 0;
 }
-int planar_two_link_solve_circles(planar_two_link_limb *limb) {
+
+/* Both solvers: the midjoint has two solutions, mirror images across the
+ * base -> end_effector line. midjoint_pos is rotated counterclockwise from
+ * that line in y-up coordinates (Godot's orientation = +1), midjoint_neg is
+ * its mirror (orientation = -1). Either pointer may be NULL to skip that
+ * solution. Outputs are written only when the return value is 0. */
+int planar_two_link_solve_circles(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg) {
     reachability_values values;
-    if (check_reachability(limb, &values))
-        return values.reachability;
+    const int reachability = check_reachability(limb, &values);
+    if (reachability)
+        return reachability;
 
     const vec2 u = values.u;
     const float n = values.n;
@@ -131,15 +126,21 @@ int planar_two_link_solve_circles(planar_two_link_limb *limb) {
     const float hh = limb->r * limb->r * inv_n - a * a;
     const float h = sqrtf(hh > 0.0f ? hh : 0.0f);
 
-    limb->midjoint.x = limb->base.x + a * u.x - h * u.y;
-    limb->midjoint.y = limb->base.y + a * u.y + h * u.x;
-
-    return values.reachability;
+    if (midjoint_pos) {
+        midjoint_pos->x = limb->base.x + a * u.x - h * u.y;
+        midjoint_pos->y = limb->base.y + a * u.y + h * u.x;
+    }
+    if (midjoint_neg) {
+        midjoint_neg->x = limb->base.x + a * u.x + h * u.y;
+        midjoint_neg->y = limb->base.y + a * u.y - h * u.x;
+    }
+    return 0;
 }
-static int planar_two_link_solve_cosines(planar_two_link_limb *limb) {
+static int planar_two_link_solve_cosines(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg) {
     reachability_values values;
-    if (check_reachability(limb, &values))
-        return values.reachability;
+    const int reachability = check_reachability(limb, &values);
+    if (reachability)
+        return reachability;
 
     const vec2 u = values.u;
     const float n = values.n;
@@ -155,15 +156,22 @@ static int planar_two_link_solve_cosines(planar_two_link_limb *limb) {
     float theta = acosf(ratio);
 
     float end_effector_angle = atan2f(u.y, u.x);
-    float midjoint_angle = end_effector_angle + theta;
 
-    limb->midjoint.x = limb->base.x + limb->r * cosf(midjoint_angle);
-    limb->midjoint.y = limb->base.y + limb->r * sinf(midjoint_angle);
-
-    return values.reachability;
+    /* Each requested solution costs its own cosf/sinf pair. */
+    if (midjoint_pos) {
+        float angle = end_effector_angle + theta;
+        midjoint_pos->x = limb->base.x + limb->r * cosf(angle);
+        midjoint_pos->y = limb->base.y + limb->r * sinf(angle);
+    }
+    if (midjoint_neg) {
+        float angle = end_effector_angle - theta;
+        midjoint_neg->x = limb->base.x + limb->r * cosf(angle);
+        midjoint_neg->y = limb->base.y + limb->r * sinf(angle);
+    }
+    return 0;
 }
 
-typedef int (*solver_fn)(planar_two_link_limb *limb);
+typedef int (*solver_fn)(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg);
 
 typedef struct solver_result {
     int status;
@@ -208,21 +216,23 @@ static const char *reachability_label(int status) {
     }
 }
 
+/* Times one solution per call (midjoint_pos), like the original benchmark. */
 static solver_result run_solver(size_t iterations, const planar_two_link_limb *input, solver_fn solver) {
     planar_two_link_limb limb = *input;
+    vec2 midjoint = { 0, 0 };
     clock_t start = 0;
     clock_t end = 0;
     int status = 0;
 
     start = clock();
     for (size_t i = 0; i < iterations; ++i)
-        status = solver(&limb);
+        status = solver(&limb, &midjoint, NULL);
     end = clock();
 
     {
         solver_result result = { 0 };
         result.status = status;
-        result.midjoint = limb.midjoint;
+        result.midjoint = midjoint;
         result.iterations = iterations;
         result.elapsed_seconds = elapsed_seconds(start, end);
         return result;
@@ -230,7 +240,7 @@ static solver_result run_solver(size_t iterations, const planar_two_link_limb *i
 }
 
 #ifdef KINETEST_C3
-typedef void (*c3_solver_fn)(limb__Limb *limb);
+typedef limb__Reachability (*c3_solver_fn)(const limb__Limb *limb, limb__Vec2 *midjoint_pos, limb__Vec2 *midjoint_neg);
 
 static solver_result run_c3_solver(size_t iterations, const planar_two_link_limb *input, c3_solver_fn solver) {
     limb__Limb limb = { 0 };
@@ -238,17 +248,19 @@ static solver_result run_c3_solver(size_t iterations, const planar_two_link_limb
     limb.end_effector = (limb__Vec2){ input->end_effector.x, input->end_effector.y };
     limb.r            = input->r;
     limb.rr           = input->R;
+    limb__Vec2 midjoint = { 0, 0 };
+    int status = 0;
 
     clock_t start = clock();
     for (size_t i = 0; i < iterations; ++i)
-        solver(&limb);
+        status = (int)solver(&limb, &midjoint, NULL);
     clock_t end = clock();
 
     {
         solver_result result = { 0 };
-        result.status = (int)limb.reachability;
-        result.midjoint.x = limb.midjoint[0];
-        result.midjoint.y = limb.midjoint[1];
+        result.status = status;
+        result.midjoint.x = midjoint[0];
+        result.midjoint.y = midjoint[1];
         result.iterations = iterations;
         result.elapsed_seconds = elapsed_seconds(start, end);
         return result;
@@ -323,8 +335,10 @@ int main(int argc, char **argv) {
     cosines_result = run_solver(iterations, &limb, planar_two_link_solve_cosines);
     circles_result = run_solver(iterations, &limb, planar_two_link_solve_circles);
 #ifdef KINETEST_C3
-    solver_result c3_cosines_result = run_c3_solver(iterations, &limb, c3_planar_two_link_solve_cosines);
-    solver_result c3_circles_result = run_c3_solver(iterations, &limb, c3_planar_two_link_solve_circles);
+    /* C3 has no const pointers, so its generated header takes limb__Limb *;
+     * the solvers never write through it. */
+    solver_result c3_cosines_result = run_c3_solver(iterations, &limb, (c3_solver_fn)c3_planar_two_link_solve_cosines);
+    solver_result c3_circles_result = run_c3_solver(iterations, &limb, (c3_solver_fn)c3_planar_two_link_solve_circles);
 #endif
 #ifdef KINETEST_ASM
     solver_result asm_result = run_c3_solver(iterations, &limb, asm_planar_two_link_solve_circles);

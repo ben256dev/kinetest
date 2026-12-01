@@ -11,9 +11,9 @@ fn float rnd(float lo, float hi)
     return lo + (hi - lo) * (float)(seed >> 8) / (float)(1 << 24);
 }
 
-alias SolveFn = fn void(Limb*);
+alias SolveFn = fn Reachability(Limb*, limb::Vec2*, limb::Vec2*);
 
-// Original circles formula, in double.
+// Original circles formula, in double (positive solution).
 fn double[<2>] reference(Limb* l)
 {
     double[<2>] base = { l.base.x, l.base.y };
@@ -57,21 +57,21 @@ fn void main()
         ref.r = r;
         ref.rr = rr;
 
-        Limb[4] got = { ref, ref, ref, ref };
-        limb::planar_two_link_solve_circles(&ref);   // status reference
+        Reachability expected = limb::planar_two_link_solve_circles(&ref, null, null);
         double[<2>] want = reference(&ref);
 
         for (int s = 0; s < 4; s++)
         {
-            solvers[s](&got[s]);
-            if (got[s].reachability != ref.reachability)
+            limb::Vec2 mid;
+            Reachability status = solvers[s](&ref, &mid, null);
+            if (status != expected)
             {
                 status_mismatch[s]++;
                 continue;
             }
-            if (ref.reachability != REACHABLE) continue;
-            float mx = got[s].midjoint.x;
-            float my = got[s].midjoint.y;
+            if (expected != REACHABLE) continue;
+            float mx = mid.x;
+            float my = mid.y;
             if (mx != mx || my != my)
             {
                 nan_count[s]++;

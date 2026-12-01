@@ -2,25 +2,26 @@
  * needs AVX2 + FMA3). Builds for Linux (ELF, SysV ABI), macOS (Mach-O, SysV
  * ABI) and Windows (COFF, Microsoft x64 ABI) from this one file.
  *
- * Both functions take a pointer to the C3 `Limb` struct (see c3/ik.c3),
- * which C sees as `limb__Limb` through the c3c-generated limb.h:
+ * Same API as the C and C3 solvers:
+ *
+ *   int fn(const Limb *limb, Vec2 *midjoint_pos, Vec2 *midjoint_neg)
+ *
+ * returns the reachability (0 reachable, 1 invalid, 2 zero distance, 3 too
+ * far, 4 too close) and, only when reachable, writes each midjoint solution
+ * whose pointer is not NULL. Limb is read-only (C3 `Limb`, C `limb__Limb`):
  *
  *   offset  0  base          float x, y
- *   offset  8  midjoint      float x, y
- *   offset 16  end_effector  float x, y
- *   offset 24  u             float x, y   (end_effector - base)
- *   offset 32  n             float        (|u|^2)
- *   offset 36  r             float
- *   offset 40  rr            float
- *   offset 44  reachability  int32        0 ok, 1 bad length, 2 zero dist,
- *                                         3 too far, 4 too close
+ *   offset  8  end_effector  float x, y
+ *   offset 16  r             float
+ *   offset 20  rr            float
  *
  * The reachability checks match Limb.check_reachability exactly. The solve
  * avoids d = sqrt(n) entirely:
  *
  *   a = ((r - R)(r + R) + n) / (2n)   (= x/d in the original)
  *   h = sqrt(r^2/n - a^2)             (= y/d in the original)
- *   midjoint = base + a*u + h*perp(u),  perp(u) = (-u.y, u.x)
+ *   midjoint_pos = base + a*u + h*perp(u),  perp(u) = (-u.y, u.x)
+ *   midjoint_neg = base + a*u - h*perp(u)   (the mirror solution)
  *
  * so the exact variant needs one divide and one sqrt instead of two of each,
  * and the fast variant replaces those with rcpss/rsqrtss + one Newton step.
@@ -28,10 +29,11 @@
  * limb instead of NaN.
  */
 /* ---- Platform layer -------------------------------------------------
- * The bodies are written for the SysV ABI (Limb* in rdi, all xmm registers
- * caller-saved). On Windows the pointer arrives in rcx and rdi, xmm6-xmm15
- * are callee-saved, so FUNC_BEGIN saves rdi and the xmm registers a function
- * uses (with SEH unwind info) and EPILOGUE restores them. */
+ * The bodies are written for the SysV ABI (arguments in rdi, rsi, rdx; all
+ * xmm registers caller-saved). On Windows the arguments arrive in rcx, rdx,
+ * r8, and rdi, rsi and xmm6-xmm15 are callee-saved, so FUNC_BEGIN saves rdi,
+ * rsi and the xmm registers a function uses (with SEH unwind info), moves the
+ * arguments into the SysV registers, and EPILOGUE restores everything. */
 #if defined(__APPLE__)
 #  define SYM(name) _##name
 #  define RODATA .section __TEXT,__const
@@ -59,8 +61,10 @@
     .seh_proc \name
     push    rdi
     .seh_pushreg rdi
-    sub     rsp, 16 * \nxmm                 /* rsp stays 16-byte aligned */
-    .seh_stackalloc 16 * \nxmm
+    push    rsi
+    .seh_pushreg rsi
+    sub     rsp, 16 * \nxmm + 8             /* re-aligns rsp to 16 bytes */
+    .seh_stackalloc 16 * \nxmm + 8
     .if \nxmm > 0
     movaps  xmmword ptr [rsp + 0], xmm6
     .seh_savexmm xmm6, 0
@@ -83,6 +87,8 @@
     .endif
     .seh_endprologue
     mov     rdi, rcx
+    mov     rsi, rdx
+    mov     rdx, r8
 #endif
 .endm
 
@@ -103,7 +109,8 @@
     .if \nxmm > 4
     movaps  xmm10, xmmword ptr [rsp + 64]
     .endif
-    add     rsp, 16 * \nxmm
+    add     rsp, 16 * \nxmm + 8
+    pop     rsi
     pop     rdi
 #endif
     ret
@@ -139,8 +146,8 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
  * finite exactly when all three are (and NaN propagates through the adds).
  * Same check as the C, C3 and arm64 solvers. */
 .macro CHECK_REACHABILITY fail
-    movss   xmm1, dword ptr [rdi + 36]      /* r */
-    movss   xmm2, dword ptr [rdi + 40]      /* R */
+    movss   xmm1, dword ptr [rdi + 16]      /* r */
+    movss   xmm2, dword ptr [rdi + 20]      /* R */
     movss   xmm7, dword ptr [rip + flt_max]
     xorps   xmm0, xmm0
     mov     eax, 1
@@ -150,14 +157,12 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
     jbe     \fail                           /* R <= 0 or NaN */
 
     movsd   xmm3, qword ptr [rdi]           /* base (x, y, 0, 0) */
-    movsd   xmm4, qword ptr [rdi + 16]      /* end effector */
+    movsd   xmm4, qword ptr [rdi + 8]       /* end effector */
     subps   xmm4, xmm3                      /* u = end - base */
-    movlps  qword ptr [rdi + 24], xmm4
     movaps  xmm5, xmm4
     mulps   xmm5, xmm5                      /* (ux^2, uy^2, 0, 0) */
     pshufd  xmm6, xmm5, 0x55                /* uy^2 */
     addss   xmm5, xmm6                      /* n = ux^2 + uy^2 */
-    movss   dword ptr [rdi + 32], xmm5
     movaps  xmm6, xmm1
     addss   xmm6, xmm2                      /* r + R */
     addss   xmm6, xmm5                      /* r + R + n, NaN if n is */
@@ -180,25 +185,36 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
     mov     eax, 4
     ucomiss xmm6, xmm5                      /* n < (r - R)^2 ? */
     ja      \fail
-
-    mov     dword ptr [rdi + 44], 0
 .endm
 
-/* Shared epilogue: xmm6 = a, xmm1 = h, xmm3 = base, xmm4 = u. */
-.macro STORE_MIDJOINT nxmm
+/* Shared epilogue: xmm6 = a, xmm1 = h, xmm3 = base, xmm4 = u. Writes the
+ * requested solutions (rsi: positive, rdx: negative; NULL skips one) and
+ * returns 0 (reachable). */
+.macro STORE_MIDJOINTS nxmm
     pshufd  xmm2, xmm4, 0xE1                /* (uy, ux) */
     xorps   xmm2, xmmword ptr [rip + sign_x] /* perp(u) = (-uy, ux) */
     shufps  xmm6, xmm6, 0                   /* broadcast a */
     shufps  xmm1, xmm1, 0                   /* broadcast h */
     mulps   xmm6, xmm4                      /* a * u */
     mulps   xmm1, xmm2                      /* h * perp(u) */
-    addps   xmm6, xmm1
-    addps   xmm6, xmm3                      /* + base */
-    movlps  qword ptr [rdi + 8], xmm6
+    test    rsi, rsi
+    jz      1f
+    movaps  xmm0, xmm6
+    addps   xmm0, xmm1
+    addps   xmm0, xmm3                      /* base + a*u + h*perp(u) */
+    movlps  qword ptr [rsi], xmm0
+1:
+    test    rdx, rdx
+    jz      2f
+    subps   xmm6, xmm1
+    addps   xmm6, xmm3                      /* base + a*u - h*perp(u) */
+    movlps  qword ptr [rdx], xmm6
+2:
+    xor     eax, eax
     EPILOGUE \nxmm
 .endm
 
-/* void asm_planar_two_link_solve_circles(Limb *limb)
+/* int asm_planar_two_link_solve_circles(const Limb *, Vec2 *pos, Vec2 *neg)
  * One divss + one sqrtss, IEEE-exact operations. */
     FUNC_BEGIN SYM(asm_planar_two_link_solve_circles), 2
     CHECK_REACHABILITY 9f
@@ -223,13 +239,12 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
     maxss   xmm1, xmm0                      /* clamp at 0 */
     sqrtss  xmm1, xmm1                      /* h */
 
-    STORE_MIDJOINT 2
+    STORE_MIDJOINTS 2
 9:
-    mov     dword ptr [rdi + 44], eax
-    EPILOGUE 2
+    EPILOGUE 2                       /* eax = status */
     FUNC_END SYM(asm_planar_two_link_solve_circles)
 
-/* void asm_planar_two_link_solve_circles_fast(Limb *limb)
+/* int asm_planar_two_link_solve_circles_fast(const Limb *, Vec2 *pos, Vec2 *neg)
  * No divide or sqrt: rcpss / rsqrtss (12-bit estimates) refined by one
  * Newton-Raphson step each (~22-23 bits, close to full float precision). */
     FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_fast), 5
@@ -278,19 +293,18 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
     mulss   xmm7, xmm10                     /* y1 */
     mulss   xmm1, xmm7                      /* h */
 
-    STORE_MIDJOINT 5
+    STORE_MIDJOINTS 5
 9:
-    mov     dword ptr [rdi + 44], eax
-    EPILOGUE 5
+    EPILOGUE 5                       /* eax = status */
     FUNC_END SYM(asm_planar_two_link_solve_circles_fast)
 
-/* void asm_planar_two_link_solve_circles_fma(Limb *limb)
+/* int asm_planar_two_link_solve_circles_fma(const Limb *, Vec2 *pos, Vec2 *neg)
  * Same algorithm as the exact variant, VEX-encoded with FMA3 (needs a CPU
  * with AVX2 + FMA; callers must check). Fused multiply-adds round once, so n
  * and the result can differ from the SSE version in the last bit. */
     FUNC_BEGIN SYM(asm_planar_two_link_solve_circles_fma), 3
-    vmovss  xmm1, dword ptr [rdi + 36]      /* r */
-    vmovss  xmm2, dword ptr [rdi + 40]      /* R */
+    vmovss  xmm1, dword ptr [rdi + 16]      /* r */
+    vmovss  xmm2, dword ptr [rdi + 20]      /* R */
     vmovss  xmm7, dword ptr [rip + flt_max]
     vxorps  xmm0, xmm0, xmm0
     mov     eax, 1
@@ -300,15 +314,13 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
     jbe     9f                              /* R <= 0 or NaN */
 
     vmovsd  xmm3, qword ptr [rdi]           /* base */
-    vmovsd  xmm4, qword ptr [rdi + 16]      /* end effector */
+    vmovsd  xmm4, qword ptr [rdi + 8]       /* end effector */
     vsubps  xmm4, xmm4, xmm3                /* u */
-    vmovlps qword ptr [rdi + 24], xmm4
     /* n is deliberately not fused: rounding it the same way as the other
      * solvers keeps reachability decisions identical at the boundaries. */
     vmulps  xmm5, xmm4, xmm4                /* (ux^2, uy^2) */
     vmovshdup xmm6, xmm5
     vaddss  xmm5, xmm5, xmm6                /* n = ux^2 + uy^2 */
-    vmovss  dword ptr [rdi + 32], xmm5
     vaddss  xmm6, xmm1, xmm2                /* r + R */
     vaddss  xmm6, xmm6, xmm5                /* r + R + n, NaN if n is */
     vucomiss xmm7, xmm6
@@ -327,7 +339,6 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
     mov     eax, 4
     vucomiss xmm6, xmm5                     /* n < (r - R)^2 ? */
     ja      9f
-    mov     dword ptr [rdi + 44], 0
 
     vmovss  xmm7, dword ptr [rip + one]
     vdivss  xmm7, xmm7, xmm5                /* inv_n */
@@ -349,12 +360,21 @@ flt_max:    .long 0x7f7fffff            /* largest finite float */
     vbroadcastss xmm6, xmm6                 /* a */
     vbroadcastss xmm2, xmm2                 /* h */
     vfmadd213ps xmm6, xmm4, xmm3            /* base + a*u */
-    vfmadd231ps xmm6, xmm2, xmm1            /* + h*perp(u) */
-    vmovlps qword ptr [rdi + 8], xmm6
+    test    rsi, rsi
+    jz      1f
+    vmovaps xmm0, xmm6
+    vfmadd231ps xmm0, xmm2, xmm1            /* + h*perp(u) */
+    vmovlps qword ptr [rsi], xmm0
+1:
+    test    rdx, rdx
+    jz      2f
+    vfnmadd231ps xmm6, xmm2, xmm1           /* - h*perp(u) */
+    vmovlps qword ptr [rdx], xmm6
+2:
+    xor     eax, eax
     EPILOGUE 3
 9:
-    mov     dword ptr [rdi + 44], eax
-    EPILOGUE 3
+    EPILOGUE 3                       /* eax = status */
     FUNC_END SYM(asm_planar_two_link_solve_circles_fma)
 
 #if defined(__ELF__)

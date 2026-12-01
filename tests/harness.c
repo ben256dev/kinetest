@@ -5,6 +5,9 @@
  *
  * Optional parts (pass the matching -D and sources/libraries):
  *   KINETEST_C3   C3 solvers from c3/limb.a (needs -Ic3/headers/<platform>)
+ * Each C/C3/asm solver is recorded twice: its positive midjoint as "<name>"
+ * and its negative (mirror) midjoint as "<name> neg".
+ *
  *   KINETEST_ASM  hand-written asm: asm/ik_x86_64.S (fma variant only runs
  *                 when the CPU has AVX2 + FMA) or asm/ik_aarch64.S
  *
@@ -30,18 +33,41 @@ typedef struct {
     void (*run)(const Case *c, Out *o, int orientation);
 } Impl;
 
-static void run_c_circles(const Case *c, Out *o, int orientation) {
-    (void)orientation;
-    planar_two_link_limb l = { {c->bx, c->by}, {c->ex, c->ey}, {0, 0}, c->r, c->R };
-    o->status = planar_two_link_solve_circles(&l);
-    o->x = l.midjoint.x; o->y = l.midjoint.y;
+/* Every C/C3/asm solver is called four ways per case: (pos, neg), (pos, NULL),
+ * (NULL, neg), (NULL, NULL). All four must return the same status and the
+ * same bits whichever outputs are requested, and nothing may be written
+ * unless the status is reachable. Violations are counted in api_errors. */
+static long api_errors;
+static const float SENTINEL[2] = { 12345.0f, -6789.0f };
+
+#define CHECK_FOUR_WAYS(f, l, vec_t)                                              \
+    do {                                                                          \
+        vec_t p1, n1, p2, n2;                                                     \
+        memcpy(&p1, SENTINEL, 8); memcpy(&n1, SENTINEL, 8);                       \
+        memcpy(&p2, SENTINEL, 8); memcpy(&n2, SENTINEL, 8);                       \
+        int s_both = (int)f(&l, &p1, &n1);                                        \
+        int s_pos = (int)f(&l, &p2, NULL);                                        \
+        int s_neg = (int)f(&l, NULL, &n2);                                        \
+        int s_none = (int)f(&l, NULL, NULL);                                      \
+        if (s_both != s_pos || s_both != s_neg || s_both != s_none)               \
+            api_errors++;                                                         \
+        else if (s_both == 0 && (memcmp(&p1, &p2, 8) || memcmp(&n1, &n2, 8)))     \
+            api_errors++;                                                         \
+        else if (s_both != 0 && (memcmp(&p1, SENTINEL, 8) || memcmp(&n1, SENTINEL, 8) || \
+                                 memcmp(&p2, SENTINEL, 8) || memcmp(&n2, SENTINEL, 8)))  \
+            api_errors++;                                                         \
+        float m[2] = { 0, 0 };                                                    \
+        if (s_both == 0) memcpy(m, orientation > 0 ? (void *)&p1 : (void *)&n1, 8); \
+        o->status = s_both; o->x = m[0]; o->y = m[1];                             \
+    } while (0)
+
+typedef int (*c_solver)(const planar_two_link_limb *, vec2 *, vec2 *);
+static void run_c(const Case *c, Out *o, int orientation, c_solver f) {
+    planar_two_link_limb l = { {c->bx, c->by}, {c->ex, c->ey}, c->r, c->R };
+    CHECK_FOUR_WAYS(f, l, vec2);
 }
-static void run_c_cosines(const Case *c, Out *o, int orientation) {
-    (void)orientation;
-    planar_two_link_limb l = { {c->bx, c->by}, {c->ex, c->ey}, {0, 0}, c->r, c->R };
-    o->status = planar_two_link_solve_cosines(&l);
-    o->x = l.midjoint.x; o->y = l.midjoint.y;
-}
+static void run_c_circles(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_circles); }
+static void run_c_cosines(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_cosines); }
 
 static void run_godot(const Case *c, Out *o, int orientation, IKResult (*f)(const IKInput *)) {
     /* Godot passes the target relative to the limb base; Vector2 math is float32. */
@@ -54,24 +80,24 @@ static void run_godot_circles(const Case *c, Out *o, int orientation) { run_godo
 static void run_godot_cosines(const Case *c, Out *o, int orientation) { run_godot(c, o, orientation, ik_cosines); }
 
 #ifdef KINETEST_C3
-static void run_limb(const Case *c, Out *o, void (*f)(limb__Limb *)) {
+typedef limb__Reachability (*limb_solver)(const limb__Limb *, limb__Vec2 *, limb__Vec2 *);
+static void run_limb(const Case *c, Out *o, int orientation, limb_solver f) {
     limb__Limb l = { 0 };
     l.base = (limb__Vec2){ c->bx, c->by };
     l.end_effector = (limb__Vec2){ c->ex, c->ey };
     l.r = c->r; l.rr = c->R;
-    f(&l);
-    o->status = (int32_t)l.reachability;
-    o->x = l.midjoint[0]; o->y = l.midjoint[1];
+    CHECK_FOUR_WAYS(f, l, limb__Vec2);
 }
-static void run_c3_circles(const Case *c, Out *o, int orientation) { (void)orientation; run_limb(c, o, c3_planar_two_link_solve_circles); }
-static void run_c3_cosines(const Case *c, Out *o, int orientation) { (void)orientation; run_limb(c, o, c3_planar_two_link_solve_cosines); }
+/* The C3 exports take a non-const Limb* in the generated header; they never write it. */
+static void run_c3_circles(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_circles); }
+static void run_c3_cosines(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_cosines); }
 #endif
 #ifdef KINETEST_ASM
-static void run_asm_circles(const Case *c, Out *o, int orientation) { (void)orientation; run_limb(c, o, asm_planar_two_link_solve_circles); }
+static void run_asm_circles(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles); }
 #if KINETEST_ASM_X86_64
-static void run_asm_fast(const Case *c, Out *o, int orientation) { (void)orientation; run_limb(c, o, asm_planar_two_link_solve_circles_fast); }
+static void run_asm_fast(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_fast); }
 #endif
-static void run_asm_fma(const Case *c, Out *o, int orientation) { (void)orientation; run_limb(c, o, asm_planar_two_link_solve_circles_fma); }
+static void run_asm_fma(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_fma); }
 #endif
 
 #ifndef HARNESS_PLATFORM
@@ -106,21 +132,27 @@ int main(int argc, char **argv) {
     }
     fclose(in);
 
-    Impl impls[16];
+    Impl impls[32];
     int n = 0;
-    impls[n++] = (Impl){ "c circles", 0, 1, run_c_circles };
-    impls[n++] = (Impl){ "c cosines", 0, 1, run_c_cosines };
+    /* "<name>" is the positive solution, "<name> neg" the mirror. */
+#define BOTH(name, fn)                                    \
+    do {                                                  \
+        impls[n++] = (Impl){ name, 0, 1, fn };            \
+        impls[n++] = (Impl){ name " neg", 0, -1, fn };    \
+    } while (0)
+    BOTH("c circles", run_c_circles);
+    BOTH("c cosines", run_c_cosines);
 #ifdef KINETEST_C3
-    impls[n++] = (Impl){ "c3 circles", 0, 1, run_c3_circles };
-    impls[n++] = (Impl){ "c3 cosines", 0, 1, run_c3_cosines };
+    BOTH("c3 circles", run_c3_circles);
+    BOTH("c3 cosines", run_c3_cosines);
 #endif
 #ifdef KINETEST_ASM
-    impls[n++] = (Impl){ "asm circles", 0, 1, run_asm_circles };
+    BOTH("asm circles", run_asm_circles);
 #if KINETEST_ASM_X86_64
-    impls[n++] = (Impl){ "asm circles fast", 0, 1, run_asm_fast };
+    BOTH("asm circles fast", run_asm_fast);
 #endif
     if (cpu_has_avx2_fma())
-        impls[n++] = (Impl){ "asm circles fma", 0, 1, run_asm_fma };
+        BOTH("asm circles fma", run_asm_fma);
     else
         fprintf(stderr, "note: CPU lacks AVX2/FMA, skipping asm circles fma\n");
 #endif
@@ -151,5 +183,11 @@ int main(int argc, char **argv) {
     }
     fclose(out);
     printf("%s: %u cases x %d implementations -> %s\n", HARNESS_PLATFORM, count, n, argv[2]);
+    if (api_errors) {
+        fprintf(stderr, "FAIL: %ld nullable-output API violations (status or bits depend on which "
+                        "outputs were requested, or outputs written when not reachable)\n", api_errors);
+        return 1;
+    }
+    printf("nullable outputs: every solver agrees whichever midjoints are requested\n");
     return 0;
 }

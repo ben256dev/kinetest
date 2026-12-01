@@ -87,6 +87,34 @@ depend on the CPU: `rcpss`/`rsqrtss` are approximations whose exact bits each ve
 so it is the one solver whose poses differ between Intel and AMD (in ~35,000 of the
 conformance cases, all well within tolerance).
 
+## API
+
+A limb is any two-segment chain in 2D: hip → knee → ankle, or shoulder → elbow → wrist.
+You give the solver the base, the end-effector target and the two lengths; it returns the
+reachability and the middle joint. A reachable target has two middle-joint solutions,
+mirror images across the base → target line, and you choose which ones you want:
+
+```c
+typedef struct { vec2 base, end_effector; float r, R; } planar_two_link_limb; /* input only */
+
+int planar_two_link_solve_circles(const planar_two_link_limb *limb,
+                                  vec2 *midjoint_pos,   /* NULL to skip */
+                                  vec2 *midjoint_neg);  /* NULL to skip */
+```
+
+- `midjoint_pos` is rotated counterclockwise from the base → target line in y-up
+  coordinates (it appears clockwise in y-down screen coordinates, such as Godot 2D);
+  `midjoint_neg` is its mirror. In Godot's terms they are `orientation = +1` and `-1`.
+- The return value is the reachability (below). The outputs are written only when it is
+  `0`; otherwise they are left untouched.
+- `planar_two_link_solve_cosines`, the C3 solvers (`Limb`, `Vec2`, returning
+  `Reachability`) and the asm solvers have the same signature and struct layout.
+- The second solution is nearly free with circles (it reuses all the shared work: about
+  0.2–0.8 ns extra) and costs one more `cos`/`sin` pair with cosines (about 4 ns).
+
+The benchmark times one solution per call. The conformance suite checks both, and that
+every solver returns the same status and the same bits whichever outputs are requested.
+
 ## Reachability rules
 
 Every implementation (C, C3, asm, Godot's native C and GDScript) returns the same status,
