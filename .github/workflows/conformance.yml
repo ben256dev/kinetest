@@ -144,11 +144,46 @@ jobs:
           # through the public API without signing in.
           python3 - <<'PY'
           import re
+          from collections import defaultdict
           text = open("report.txt").read()
-          for title, body in re.findall(r"== (.+?) ==\n(.*?)(?=\n== |\nRESULT|\Z)", text, re.S):
-              body = body.strip()[:60000].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
-              title = title[:200].replace("%", "%25").replace(",", "%2C").replace(":", "%3A")
-              print(f"::notice title={title}::{body}")
+          def esc_title(t):
+              return t[:200].replace("%", "%25").replace(",", "%2C").replace(":", "%3A")
+          def esc(t):
+              return t.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          def notice(title, body):
+              # GitHub truncates annotations at ~4 KB: split on line boundaries.
+              chunk, part = [], 1
+              for line in body.splitlines() + [None]:
+                  if line is None or sum(len(l) + 1 for l in chunk) + len(line) > 3800:
+                      if chunk:
+                          print(f"::notice title={esc_title(f'{title} ({part})')}::{esc(chr(10).join(chunk))}")
+                          part += 1
+                      chunk = []
+                  if line is not None:
+                      chunk.append(line)
+          sections = dict(re.findall(r"== (.+?) ==\n(.*?)(?=\n== |\nRESULT|\Z)", text, re.S))
+          # Compact summary: per platform, implementations run and differences.
+          summary = defaultdict(lambda: [0, 0, 0, 0.0])  # impls, status diffs, circles bit diffs, max diff
+          for title, body in sections.items():
+              if title.startswith("A."):
+                  for line in body.splitlines()[1:]:
+                      if line.strip():
+                          summary[line.split()[0]][0] += 1
+              if title.startswith("B2."):
+                  for line in body.splitlines()[1:]:
+                      m = re.match(r"(\S+)\s+(.+?)\s+(\S+)\s+(\d+)\s+(\d+)\s+([\d.]+)t$", line)
+                      if m:
+                          row = summary[m[1]]
+                          row[1] += int(m[4])
+                          if "circles" in m[2]:
+                              row[2] += int(m[5])
+                          row[3] = max(row[3], float(m[6]))
+          lines = [f"{'platform':24} {'impls':>5} {'status diffs':>12} {'circles bit diffs':>17} {'max pose diff':>13}"]
+          for platform, (n, st, bits, diff) in summary.items():
+              lines.append(f"{platform:24} {n:5} {st:12} {bits:17} {diff:12.3f}t")
+          notice("summary", "\n".join(lines))
+          for title, body in sections.items():
+              notice(title, body.strip())
           print("::notice title=result::" + text.strip().splitlines()[-1])
           PY
           exit "$status"
