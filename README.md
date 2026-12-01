@@ -82,7 +82,10 @@ GCC's C.
 
 `asm circles fast` loses because this benchmark measures throughput, and `divss`/`sqrtss`
 issue every few cycles on modern CPUs. The approximation plus Newton steps just add
-instructions. It is also less accurate when the limb is fully stretched.
+instructions. It is also less accurate when the limb is fully stretched. And its results
+depend on the CPU: `rcpss`/`rsqrtss` are approximations whose exact bits each vendor chooses,
+so it is the one solver whose poses differ between Intel and AMD (in ~35,000 of the
+conformance cases, all well within tolerance).
 
 ## Reachability rules
 
@@ -121,10 +124,15 @@ specified range. It exits non-zero if part A fails.
 
 `tests/emulate.sh` (after `tests/run.sh`) runs the suite on arm64 Linux under qemu-user
 and on Windows under wine, with Godot for Windows too if `GODOT_WIN` points at its console
-executable. Results: every implementation gives the same status on every platform; the
-circles solvers, GDScript and the native extension give bit-identical poses on x86-64
-Linux, arm64 Linux and Windows (apart from NaN sign bits in the unspecified range); and
-cosines differs only in the last bits, from each platform's `acosf`/`atan2f`/`cosf`/`sinf`.
+executable. Results, emulated and on CI's real hardware (Linux, Windows and macOS, each on x86-64 and
+arm64; gcc, clang and zig builds; Godot on all six):
+
+- every implementation returns the same status as the original C on every case, everywhere;
+- the circles solvers, GDScript and the native extension give bit-identical poses everywhere,
+  except `asm circles fast` on AMD vs Intel (see above) and NaN sign bits in the
+  unspecified input range;
+- cosines differs only in the last bits (at most 0.062 of the tolerance), from each
+  platform's `acosf`/`atan2f`/`cosf`/`sinf`.
 
 `tests/cross_build.sh <target>` cross-compiles the harness with zig for `linux-x86_64`,
 `linux-aarch64`, `windows-x86_64`, `windows-aarch64`, `macos-x86_64` and `macos-aarch64`.
