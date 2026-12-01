@@ -54,6 +54,7 @@ the lengths are close.)
 - `asm circles fast` (x86-64 only): `rcpss`/`rsqrtss` + one Newton step instead of divide/sqrt
 - `asm circles fma`: AVX2 + FMA3 on x86-64 (only run if the CPU supports it); FMA is
   baseline on arm64
+- `asm circles k ...`: the factored-K solvers, see [below](#the-factored-k-solve)
 
 Building this needs the C3 library from above (use `asm/ik_aarch64.S` on arm64):
 
@@ -129,6 +130,118 @@ depend on the CPU: `rcpss`/`rsqrtss` are approximations whose exact bits each ve
 so it is the one solver whose poses differ between Intel and AMD (in ~35,000 of the
 conformance cases, all well within tolerance).
 
+## The factored-K solve
+
+The same circles method, rearranged so the reachability checks *are* the square root's
+argument (from the ben256 circle IK article, "Making It Faster"):
+
+```
+S = r + R,  D = r − R,  n = |u|²
+far   = S² − n          (< 0: too far)
+close = n − D²          (< 0: too close)
+s = 1 / 2n,   a = (D·S + n)·s,   h = sqrt((far·s)·(close·s))
+midjoint = base + a·u ± h·perp(u)
+```
+
+`(far·s)(close·s)` is `y²/d²` with `y² = K/4d²`, where `K = far·close` comes from factoring
+`4d²(r² − x²)` twice. Once both reach checks pass, both factors are ≥ 0, so the square root
+never needs a clamp. Scaling each factor by `s` before multiplying matters: `K` itself
+reaches `4r²R²` and overflows float32 for lengths around 3e9, which the conformance suite's
+large-limb cases catch.
+
+Variants, in C (`ik_speed_test.c`), C3 (`c3/ik.c3`) and hand-written asm for x86-64 and
+arm64 (the K section of `asm/ik_x86_64.S` and `asm/ik_aarch64.S`):
+
+| variant | what changes |
+| ------- | ------------ |
+| `circles k` | the formula above, in float |
+| `circles k leg` | `(r+R)²`, `(r−R)²` and `r² − R²` computed once per leg (`planar_two_link_leg_make`), solve takes `(leg, base, end, pos, neg)` |
+| `circles k dbl` | `far` and `close` computed in double: float products and `r ± R` are exact there, so each factor is rounded once, from exact inputs |
+| `circles k fma` (asm) | `far = fma(S, S, −n)`, `close = fma(−D, D, n)`, `a = fma(D, S, n)·s`: `S²` and `D²` are never rounded on their own |
+| `circles k guard` | treats a subnormal `n` as zero distance (every circles solver otherwise returns NaN/inf poses there) |
+| `circles quilez` | Inigo Quilez's published form (`w = n + r² − R²`, `max(4r²n − w², 0)`), kept as a reference |
+
+The plain asm variants match the C and C3 ones bit for bit, and the asm `fma` variants
+match each other on x86-64 (AVX2 + FMA3) and arm64, on every conformance case.
+
+**Speed** on this laptop (i7-1260P P-core, `taskset -c 0`, 40M iterations, median of 5,
+GCC 14 `-O3`), ns per solve for one midjoint:
+
+| variant | C | C3 | asm |
+| ------- | -: | -: | --: |
+| cosines | 29.10 | 27.40 | |
+| circles (a/h) | 5.22 | 3.87 | 3.85 (fma 3.44) |
+| circles quilez | 5.27 | 3.90 | |
+| circles k | 4.76 | 3.63 | 3.43 |
+| circles k leg | 4.58 | 3.46 | 3.07 |
+| circles k fma | | | 2.98 |
+| circles k leg fma | | | **2.68** |
+| circles k dbl | 6.37 | 4.96 | 4.77 |
+| circles k leg dbl | 5.84 | 4.36 | 4.02 |
+
+Requesting both midjoints adds 0.1–0.2 ns in asm.
+
+And on CI's runners (shared cloud machines, so indicative only: native build, 20M
+iterations, median of 3; from the `bench <platform>` notices of the conformance workflow):
+
+| ns | Linux x86-64 (EPYC 9V45) | Windows x86-64 (EPYC 7763) | Linux arm64 (Neoverse) | Windows arm64 | macOS arm64 (M1 VM) |
+| --- | --: | --: | --: | --: | --: |
+| cosines (C) | 23.71 | 50.30 | 40.15 | 42.90 | 17.41 |
+| circles (C) | 3.55 | 7.45 | 7.01 | 6.75 | 4.68 |
+| c3 circles | 3.06 | 6.95 | 6.36 | 6.55 | 4.46 |
+| asm circles fma | 2.90 | 6.95 | 5.82 | 5.85 | 4.42 |
+| c3 circles k | 2.83 | 6.80 | 6.08 | 6.20 | 4.64 |
+| asm circles k | 2.59 | 5.45 | 5.85 | 5.80 | 3.98 |
+| c3 circles k leg | 2.55 | 5.15 | 5.45 | 5.50 | 3.92 |
+| asm circles k leg | 2.34 | 4.65 | 4.97 | 4.95 | 2.89 |
+| asm circles k fma | 2.36 | 4.45 | 5.32 | 5.35 | 3.24 |
+| asm circles k leg fma | **2.22** | **4.35** | **4.83** | **4.90** | **2.82** |
+| c3 circles k leg dbl | 3.09 | 6.10 | 6.89 | 6.85 | 3.90 |
+| asm circles k leg dbl | 2.88 | 5.45 | 6.71 | 6.75 | 3.88 |
+
+(The macOS x86-64 runner, an i7-8700B VM, varies too much from run to run to rank anything.)
+The per-leg fused asm is the fastest solve on every platform: 6–12× faster than the law of
+cosines, and it takes 24–37% less time than C3's a/h circles solve.
+
+**How the asm gets there.** The benchmark is latency-bound (about five calls fit in the
+out-of-order window), so what counts is the dependency chain after the divide, not the
+instruction count.
+
+- x86-64 keeps every value broadcast in both SIMD lanes from the start
+  (`(r, R) + (R, r) = (S, S)`, `u² + swap(u²) = (n, n)`, bit-equal because `+` and `·`
+  commute), so nothing between the `divps` and the stores is a shuffle. Written with the same
+  instruction count but scalar, broadcasting `s` and `h` after the divide, `asm circles k` ran
+  at 3.9 ns, slower than C3. The reach checks are the two factors, tested with one sign-mask
+  branch, and the failure statuses live in a cold block (unreachable targets cost ~0.25 ns
+  more than in C3). The K solvers use only `xmm0`–`xmm5` and name their arguments per ABI,
+  so on Windows they need no prologue: the first version pushed `rdi`/`rsi` and spilled
+  `xmm6`/`xmm7` there, and lost to C3 on the Windows runner by up to 1 ns.
+- arm64 does the opposite: it multiplies a vector by one lane directly
+  (`fmul v.2s, v.2s, v.s[0]`), and scalar `fdiv`/`fsqrt` and `fcmp` branches are cheaper than
+  their vector forms, so the core is scalar. A port of the x86-64 broadcast layout ran
+  ~0.4 ns slower than C3 on Neoverse.
+- On arm64 the double-factor variants stay level with C3 (scalar `fcvt`s dominate).
+
+**Accuracy near full stretch** (section A2 of the suite, `near_extension` cases: worst pose
+error ÷ (r + R) at `|u| = (r + R)(1 − gap)`):
+
+| variant | gap 1e-1 | 1e-3 | 1e-5 | 1e-6 | 1e-7 |
+| ------- | -------: | ---: | ---: | ---: | ---: |
+| cosines | 5.8e-6 | 1.8e-5 | 2.2e-4 | 4.4e-4 | 4.2e-4 |
+| circles (a/h) | 4.7e-6 | 1.3e-5 | 2.1e-4 | 4.2e-4 | 3.4e-4 |
+| circles quilez | 3.4e-6 | 1.9e-5 | 1.4e-4 | 3.9e-4 | 3.4e-4 |
+| circles k | 1.1e-6 | 1.4e-6 | 1.3e-5 | 5.3e-5 | 2.0e-4 |
+| circles k fma | 1.1e-6 | 1.4e-6 | 1.1e-5 | 4.1e-5 | 1.4e-4 |
+| circles k dbl | 1.1e-6 | 1.4e-6 | 4.1e-7 | 1.2e-6 | 5.5e-7 |
+
+(The ~1e-6 floor is the float output itself: `base + …` rounded with |base| up to 14
+against legs as short as 0.2.) The factored K is 4–16× more accurate than the a/h form down
+to a gap of 1e-5. Right at full stretch, the rounding already in `r + R` and `n` dominates:
+FMA removes the rounding of `S²` and `D²` but not that, and only the double factors remove
+it (Kahan, *Miscalculating Area and Angles of a Needle-like Triangle*, p. 5). The double
+factors also decide reachability at the exact boundary: they disagree with exact geometry
+in 729 boundary cases, against 9,924 for every float solver.
+
 ## API
 
 A limb is any two-segment chain in 2D: hip → knee → ankle, or shoulder → elbow → wrist.
@@ -160,7 +273,9 @@ and the same bits whichever outputs are requested.
 ## Reachability rules
 
 Every implementation (C, C3, asm, Godot's native C and GDScript) returns the same status,
-checked in this order:
+checked in this order (the double-factor K solvers evaluate the two reach comparisons in
+double, so right at a boundary they can differ from float `(r ± R)²`, in favor of exact
+geometry):
 
 | status | name | when |
 | ------ | ---- | ---- |
@@ -175,12 +290,12 @@ longer than the base-to-target distance) are outside the specified range.
 
 ## Conformance suite
 
-[`tests/`](tests) runs ~278,000 limbs through every implementation and checks them
+[`tests/`](tests) runs ~298,000 limbs through every implementation and checks them
 against **exact** geometry: the ground truth is computed from the exact rational value of
 each float32 input, not with more floating point. The cases cover random limbs at
 every scale, exact reach boundaries nudged by single ulps, equal lengths, zero and
 near-zero distances, invalid and non-finite inputs, float32 overflow/underflow, axis and
-quadrant directions, and limbs far from the origin.
+quadrant directions, limbs far from the origin, and limbs a hair short of full stretch.
 
 ```bash
 tests/run.sh          # host: C, C3, asm, Godot C, GDScript and NativeIK (needs c3c, godot4)
@@ -190,17 +305,23 @@ The report has three parts: **A** correctness (status vs exact geometry; a statu
 differ inside a provable rounding band around a threshold; pose error vs a tolerance
 derived from float32 rounding), **B** agreement (with the original `c circles`, and bit
 for bit across platforms and compilers), and **C** behavior on inputs outside the
-specified range. It exits non-zero if part A fails.
+specified range, plus an informational **A2** table of accuracy near full stretch, where
+part A's tolerance is too loose to tell solvers apart. It exits non-zero if part A fails
+(the reference `circles quilez` rows are expected to fail and are marked as such).
 
 `tests/emulate.sh` (after `tests/run.sh`) runs the suite on arm64 Linux under qemu-user
 and on Windows under wine, with Godot for Windows too if `GODOT_WIN` points at its console
 executable. Results, emulated and on CI's real hardware (Linux, Windows and macOS, each on x86-64 and
 arm64; gcc, clang and zig builds; Godot on all six):
 
-- every implementation returns the same status as the original C on every case, everywhere;
-- the circles solvers, GDScript and the native extension give bit-identical poses everywhere,
-  except `asm circles fast` on AMD vs Intel (see above) and NaN sign bits in the
-  unspecified input range;
+- every implementation returns the same status as the original C on every case, everywhere,
+  except the double-factor K solvers, which decide the reach boundary in double and match
+  exact geometry in 9,195 more boundary cases, and `circles k guard` in the unspecified
+  underflow range;
+- the circles solvers (a/h and K, in C, C3 and asm, including the x86-64 AVX2 + FMA3 and
+  arm64 fused K variants, which match each other), GDScript and the native extension give
+  bit-identical poses everywhere, except `asm circles fast` on AMD vs Intel (see above) and
+  NaN sign bits in the unspecified input range;
 - cosines differs only in the last bits (at most 0.062 of the tolerance), from each
   platform's `acosf`/`atan2f`/`cosf`/`sinf`.
 
@@ -208,7 +329,8 @@ arm64; gcc, clang and zig builds; Godot on all six):
 `linux-aarch64`, `windows-x86_64`, `windows-aarch64`, `macos-x86_64` and `macos-aarch64`.
 [`.github/workflows/conformance.yml`](.github/workflows/conformance.yml) runs the suite on
 real Linux, Windows and macOS runners (x86-64 and arm64), each with the zig build, the
-platform's own compiler, and Godot, and checks all results together.
+platform's own compiler, and Godot, and checks all results together. Each runner also
+benchmarks its native build and publishes the medians as a `bench <platform>` notice.
 
 ## Kinetest Usage
 
