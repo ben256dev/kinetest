@@ -68,6 +68,7 @@ CATEGORIES = [
     "overflow_underflow",    # |u|^2 or (r+R)^2 overflow, subnormal geometry
     "axes_quadrants",        # targets on axes and diagonals in every quadrant
     "large_base_offset",     # small limbs far from the origin (cancellation)
+    "near_extension",        # |u| = (r+R)(1 - gap), gap 1e-1..1e-7: accuracy near full stretch
 ]
 CAT = {name: i for i, name in enumerate(CATEGORIES)}
 
@@ -221,6 +222,16 @@ def generate():
         bx, by = off * math.cos(t), off * math.sin(t)
         ex, ey = annulus_point(bx, by, r, R, 0.0, 1.0)
         add("large_base_offset", bx, by, ex, ey, r, R)
+
+    # -- near_extension: own RNG, so adding it leaves every case above unchanged
+    rng2 = random.Random(0x57E7C4)
+    for gap in (1e-1, 1e-3, 1e-5, 1e-6, 1e-7):
+        for k in range(4000):
+            r, R = rng2.uniform(0.1, 10), rng2.uniform(0.1, 10)
+            # Half at the origin (clean gaps), half with a base offset.
+            bx, by = (0.0, 0.0) if k % 2 == 0 else (rng2.uniform(-10, 10), rng2.uniform(-10, 10))
+            d, t = (r + R) * (1 - gap), rng2.uniform(-math.pi, math.pi)
+            add("near_extension", bx, by, bx + d * math.cos(t), by + d * math.sin(t), r, R)
 
     return cases
 

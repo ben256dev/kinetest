@@ -68,6 +68,21 @@ static void run_c(const Case *c, Out *o, int orientation, c_solver f) {
     CHECK_FOUR_WAYS(f, l, vec2);
 }
 static void run_c_circles(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_circles); }
+static void run_c_circles_k(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_circles_k); }
+static void run_c_circles_k_guard(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_circles_k_guard); }
+static void run_c_circles_quilez(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_circles_quilez); }
+/* Leg API: the case's constants are made per case, then the solver is checked the same four ways. */
+static int leg_call(const planar_two_link_limb *l, vec2 *p, vec2 *n) {
+    planar_two_link_leg leg = planar_two_link_leg_make(l->r, l->R);
+    return planar_two_link_solve_circles_k_leg(&leg, &l->base, &l->end_effector, p, n);
+}
+static void run_c_circles_k_leg(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, leg_call); }
+static void run_c_circles_k_dbl(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_circles_k_dbl); }
+static int leg_dbl_call(const planar_two_link_limb *l, vec2 *p, vec2 *n) {
+    planar_two_link_leg_dbl leg = planar_two_link_leg_dbl_make(l->r, l->R);
+    return planar_two_link_solve_circles_k_leg_dbl(&leg, &l->base, &l->end_effector, p, n);
+}
+static void run_c_circles_k_leg_dbl(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, leg_dbl_call); }
 static void run_c_cosines(const Case *c, Out *o, int orientation) { run_c(c, o, orientation, planar_two_link_solve_cosines); }
 
 static void run_godot(const Case *c, Out *o, int orientation, IKResult (*f)(const IKInput *)) {
@@ -91,6 +106,22 @@ static void run_limb(const Case *c, Out *o, int orientation, limb_solver f) {
 }
 /* The C3 exports take a non-const Limb* in the generated header; they never write it. */
 static void run_c3_circles(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_circles); }
+static void run_c3_circles_k(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_circles_k); }
+static void run_c3_circles_k_guard(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_circles_k_guard); }
+static void run_c3_circles_quilez(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_circles_quilez); }
+static limb__Reachability c3_leg_call(const limb__Limb *l, limb__Vec2 *p, limb__Vec2 *n) {
+    limb__Leg leg = c3_planar_two_link_leg_make(l->r, l->rr);
+    limb__Vec2 base = l->base, end = l->end_effector;
+    return c3_planar_two_link_solve_circles_k_leg(&leg, &base, &end, p, n);
+}
+static void run_c3_circles_k_leg(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, c3_leg_call); }
+static void run_c3_circles_k_dbl(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_circles_k_dbl); }
+static limb__Reachability c3_leg_dbl_call(const limb__Limb *l, limb__Vec2 *p, limb__Vec2 *n) {
+    limb__LegDbl leg = c3_planar_two_link_leg_dbl_make(l->r, l->rr);
+    limb__Vec2 base = l->base, end = l->end_effector;
+    return c3_planar_two_link_solve_circles_k_leg_dbl(&leg, &base, &end, p, n);
+}
+static void run_c3_circles_k_leg_dbl(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, c3_leg_dbl_call); }
 static void run_c3_cosines(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, (limb_solver)c3_planar_two_link_solve_cosines); }
 #endif
 #ifdef KINETEST_ASM
@@ -138,7 +169,7 @@ int main(int argc, char **argv) {
     }
     fclose(in);
 
-    Impl impls[40];
+    Impl impls[64];
     int n = 0;
     /* "<name>" is the positive solution, "<name> neg" the mirror. */
 #define BOTH(name, fn)                                    \
@@ -147,9 +178,21 @@ int main(int argc, char **argv) {
         impls[n++] = (Impl){ name " neg", 0, -1, fn };    \
     } while (0)
     BOTH("c circles", run_c_circles);
+    BOTH("c circles k", run_c_circles_k);
+    BOTH("c circles k guard", run_c_circles_k_guard);
+    BOTH("c circles k leg", run_c_circles_k_leg);
+    BOTH("c circles k dbl", run_c_circles_k_dbl);
+    BOTH("c circles k leg dbl", run_c_circles_k_leg_dbl);
+    BOTH("c circles quilez", run_c_circles_quilez);
     BOTH("c cosines", run_c_cosines);
 #ifdef KINETEST_C3
     BOTH("c3 circles", run_c3_circles);
+    BOTH("c3 circles k", run_c3_circles_k);
+    BOTH("c3 circles k guard", run_c3_circles_k_guard);
+    BOTH("c3 circles k leg", run_c3_circles_k_leg);
+    BOTH("c3 circles k dbl", run_c3_circles_k_dbl);
+    BOTH("c3 circles k leg dbl", run_c3_circles_k_leg_dbl);
+    BOTH("c3 circles quilez", run_c3_circles_quilez);
     BOTH("c3 cosines", run_c3_cosines);
 #endif
 #ifdef KINETEST_ASM

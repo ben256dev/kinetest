@@ -230,6 +230,10 @@ def main():
         runs.append((path, platform, impls))
 
     hard_fail = False
+    # Reference solvers kept to compare against, known to fail section A:
+    # their rows print as usual but do not fail the run.
+    EXPECTED_FAIL = {"c circles quilez", "c3 circles quilez"}
+
     print(f"{len(cases)} cases, {Counter(situations)['regular']} regular "
           f"(checked against exact geometry), {len(cases) - Counter(situations)['regular']} special")
 
@@ -246,7 +250,10 @@ def main():
             bad_pose = total["INACCURATE POSE"] + total["NaN/inf POSE"]
             w = max(worst.values(), key=lambda t: t[0], default=(0.0, None))
             flag = "  <-- FAIL" if total["WRONG STATUS"] or bad_pose else ""
-            hard_fail |= bool(flag)
+            if flag and impl["name"].removesuffix(" neg") in EXPECTED_FAIL:
+                flag = "  (expected: published form)"
+            else:
+                hard_fail |= bool(flag)
             print(f"{platform:24} {impl['name']:22} {total['WRONG STATUS']:12} {bad_pose:9} "
                   f"{total['boundary status']:9} {w[0]:9.3f}{flag}")
             if flag and not args.quiet:
@@ -311,6 +318,44 @@ def main():
             print(f"{platform:24} {name:22} {base_platform:22} {d_status:7} {d_bits:10} {max_diff:8.3f}t")
         print("   (pose bits = cases with the same status but different midjoint bits;"
               " max diff in units of the accuracy tolerance t)")
+
+    # ---- Section A2: accuracy near full stretch (informational)
+    # Section A's tolerance widens by up to ~1/sqrt(eps) as y -> 0, so it
+    # cannot tell solvers apart here. This reports the worst pose error as a
+    # fraction of the leg length r + R, binned by the exact gap
+    # 1 - |u| / (r + R). Output rounding alone is ~eps/2 of |base| + r + R.
+    if "near_extension" in cats:
+        cat_id = cats.index("near_extension")
+        bins = [1e-1, 1e-3, 1e-5, 1e-6, 1e-7]
+        idx = [i for i, c in enumerate(cases) if c[0] == cat_id and situations[i] == "regular"
+               and refs[i] and refs[i]["status"] == REACHABLE and "a_u" in refs[i]]
+        def bin_of(i):
+            c, ref = cases[i], refs[i]
+            gap = 1 - ref["dist"] / (c[5] + c[6])
+            return min(range(len(bins)), key=lambda b: abs(math.log10(max(gap, 1e-12)) - math.log10(bins[b])))
+        bin_idx = {i: bin_of(i) for i in idx}
+        print("\n== A2. Accuracy near full stretch: worst pose error / (r + R), by gap (informational) ==")
+        print(f"{'platform':24} {'implementation':22} " + " ".join(f"{'gap ' + format(b, '.0e'):>9}" for b in bins))
+        for path, platform, impls in runs:
+            for impl in impls:
+                if impl["orientation"] != 1:
+                    continue
+                worst = [0.0] * len(bins)
+                for i in idx:
+                    if impl["status"][i] != REACHABLE:
+                        continue
+                    ref, c = refs[i], cases[i]
+                    x, y = impl["x"][i], impl["y"][i]
+                    if impl["frame"] == 1:
+                        x, y = x + ref["base"][0], y + ref["base"][1]
+                    rx = ref["a_u"][0] + ref["h_perp"][0]
+                    ry = ref["a_u"][1] + ref["h_perp"][1]
+                    err = max(abs(x - rx), abs(y - ry)) / (c[5] + c[6])
+                    if math.isnan(err):
+                        err = math.inf
+                    b = bin_idx[i]
+                    worst[b] = max(worst[b], err)
+                print(f"{platform:24} {impl['name']:22} " + " ".join(f"{w:9.1e}" for w in worst))
 
     # ---- Section C: behavior where implementations' rules differ
     print("\n== C. Behavior on special inputs (status counts per situation) ==")

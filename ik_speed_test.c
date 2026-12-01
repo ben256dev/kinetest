@@ -139,6 +139,241 @@ int planar_two_link_solve_circles(const planar_two_link_limb *limb, vec2 *midjoi
     }
     return 0;
 }
+/* The same circles solve written with K (ben256 circle_ik "Making It Faster"):
+ *   K = ((r + R)^2 - n)(n - (r - R)^2),  y = +-sqrt(K) / 2d
+ *   midjoint = base + s((r^2 - R^2 + n) u +- sqrt(K) p),  s = 1 / 2n
+ * The two factors of K are the reach checks themselves (as subtractions, so
+ * the statuses match check_reachability bit for bit), and K is then a
+ * product of two numbers already known to be >= 0: no clamp before sqrt. */
+static inline int circles_k_core(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg, int guard) {
+    const float r = limb->r, R = limb->R;
+    if (!(r > 0.0f && R > 0.0f))
+        return 1;
+
+    const vec2 u = { limb->end_effector.x - limb->base.x, limb->end_effector.y - limb->base.y };
+    const float n = u.x * u.x + u.y * u.y;
+
+    const float radii_sum = r + R;
+    if (!(radii_sum + n <= FLT_MAX))
+        return 1;
+    /* guard: a subnormal n makes s = 0.5f / n overflow to inf, so the pose
+     * would be NaN/inf under a "reachable" status. Treat it as zero distance. */
+    if (guard ? n < FLT_MIN : n == 0.0f)
+        return 2;
+
+    const float radii_diff = r - R;
+    const float far = radii_sum * radii_sum - n;    /* < 0: too far   */
+    if (far < 0.0f)
+        return 3;
+    const float close = n - radii_diff * radii_diff; /* < 0: too close */
+    if (close < 0.0f)
+        return 4;
+
+    const float s = 0.5f / n;
+    const float a = (radii_diff * radii_sum + n) * s;
+    const float h = sqrtf((far * s) * (close * s)); /* scaled: K itself overflows */
+
+    if (midjoint_pos) {
+        midjoint_pos->x = limb->base.x + a * u.x - h * u.y;
+        midjoint_pos->y = limb->base.y + a * u.y + h * u.x;
+    }
+    if (midjoint_neg) {
+        midjoint_neg->x = limb->base.x + a * u.x + h * u.y;
+        midjoint_neg->y = limb->base.y + a * u.y - h * u.x;
+    }
+    return 0;
+}
+int planar_two_link_solve_circles_k(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg) {
+    return circles_k_core(limb, midjoint_pos, midjoint_neg, 0);
+}
+int planar_two_link_solve_circles_k_guard(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg) {
+    return circles_k_core(limb, midjoint_pos, midjoint_neg, 1);
+}
+
+/* K with the leg's constants computed once (planar_two_link_leg_make) instead
+ * of on every solve. Same operations on the same values, so bit-identical to
+ * planar_two_link_solve_circles_k. */
+typedef struct planar_two_link_leg {
+    float radii_sum;   /* r + R */
+    float sum_sq;      /* (r + R)^2 */
+    float diff_sq;     /* (r - R)^2 */
+    float rr_diff;     /* r^2 - R^2, as (r - R)(r + R) */
+    float radii_diff;  /* r - R (for fused (r - R)^2 in the fma asm) */
+    int   valid;       /* both lengths positive (and not NaN) */
+} planar_two_link_leg;
+/* Layout shared with C3 Leg and read by the asm leg solvers:
+ * 0 radii_sum, 4 sum_sq, 8 diff_sq, 12 rr_diff, 16 radii_diff, 20 valid (byte). */
+
+planar_two_link_leg planar_two_link_leg_make(float r, float R) {
+    planar_two_link_leg leg = { 0 };
+    leg.valid = r > 0.0f && R > 0.0f;
+    leg.radii_sum = r + R;
+    leg.sum_sq = leg.radii_sum * leg.radii_sum;
+    leg.diff_sq = (r - R) * (r - R);
+    leg.rr_diff = (r - R) * leg.radii_sum;
+    leg.radii_diff = r - R;
+    return leg;
+}
+
+int planar_two_link_solve_circles_k_leg(const planar_two_link_leg *leg, const vec2 *base, const vec2 *end_effector,
+                                        vec2 *midjoint_pos, vec2 *midjoint_neg) {
+    if (!leg->valid)
+        return 1;
+    const vec2 u = { end_effector->x - base->x, end_effector->y - base->y };
+    const float n = u.x * u.x + u.y * u.y;
+    if (!(leg->radii_sum + n <= FLT_MAX))
+        return 1;
+    if (n == 0.0f)
+        return 2;
+    const float far = leg->sum_sq - n;
+    if (far < 0.0f)
+        return 3;
+    const float close = n - leg->diff_sq;
+    if (close < 0.0f)
+        return 4;
+
+    const float s = 0.5f / n;
+    const float a = (leg->rr_diff + n) * s;
+    const float h = sqrtf((far * s) * (close * s));
+
+    if (midjoint_pos) {
+        midjoint_pos->x = base->x + a * u.x - h * u.y;
+        midjoint_pos->y = base->y + a * u.y + h * u.x;
+    }
+    if (midjoint_neg) {
+        midjoint_neg->x = base->x + a * u.x + h * u.y;
+        midjoint_neg->y = base->y + a * u.y - h * u.x;
+    }
+    return 0;
+}
+
+/* K with its two factors computed in double (suggested by the ben256 session,
+ * after Kahan p. 5): a float product is exact in double, and r + R, r - R are
+ * exact in double, so far and close are each rounded once, from exact inputs
+ * (n only loses bits beyond double's 53). Everything after stays float.
+ * The reach checks then test the (nearly) exact n > (r+R)^2 rather than the
+ * comparison against a rounded float (r+R)^2. */
+int planar_two_link_solve_circles_k_dbl(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg) {
+    const float r = limb->r, R = limb->R;
+    if (!(r > 0.0f && R > 0.0f))
+        return 1;
+
+    const vec2 u = { limb->end_effector.x - limb->base.x, limb->end_effector.y - limb->base.y };
+    const double nd = (double)u.x * u.x + (double)u.y * u.y;
+    const float n = (float)nd;
+
+    const float radii_sum = r + R;
+    if (!(radii_sum + n <= FLT_MAX))
+        return 1;
+    if (n == 0.0f)
+        return 2;
+
+    const double S = (double)r + R, D = (double)r - R;
+    const double far = S * S - nd;
+    if (far < 0.0)
+        return 3;
+    const double close = nd - D * D;
+    if (close < 0.0)
+        return 4;
+
+    const float s = 0.5f / n;
+    const float a = ((r - R) * radii_sum + n) * s;
+    const float h = sqrtf(((float)far * s) * ((float)close * s));
+
+    if (midjoint_pos) {
+        midjoint_pos->x = limb->base.x + a * u.x - h * u.y;
+        midjoint_pos->y = limb->base.y + a * u.y + h * u.x;
+    }
+    if (midjoint_neg) {
+        midjoint_neg->x = limb->base.x + a * u.x + h * u.y;
+        midjoint_neg->y = limb->base.y + a * u.y - h * u.x;
+    }
+    return 0;
+}
+
+/* The double-factor K with the leg's constants made once. */
+typedef struct planar_two_link_leg_dbl {
+    double sum_sq;     /* (r + R)^2, exact */
+    double diff_sq;    /* (r - R)^2, exact */
+    float  radii_sum;  /* r + R (float, for the finiteness check) */
+    float  rr_diff;    /* r^2 - R^2, as (r - R)(r + R) in float */
+    int    valid;
+} planar_two_link_leg_dbl;
+
+planar_two_link_leg_dbl planar_two_link_leg_dbl_make(float r, float R) {
+    planar_two_link_leg_dbl leg = { 0 };
+    const double S = (double)r + R, D = (double)r - R;
+    leg.sum_sq = S * S;
+    leg.diff_sq = D * D;
+    leg.radii_sum = r + R;
+    leg.rr_diff = (r - R) * leg.radii_sum;
+    leg.valid = r > 0.0f && R > 0.0f;
+    return leg;
+}
+
+int planar_two_link_solve_circles_k_leg_dbl(const planar_two_link_leg_dbl *leg, const vec2 *base, const vec2 *end_effector,
+                                            vec2 *midjoint_pos, vec2 *midjoint_neg) {
+    if (!leg->valid)
+        return 1;
+    const vec2 u = { end_effector->x - base->x, end_effector->y - base->y };
+    const double nd = (double)u.x * u.x + (double)u.y * u.y;
+    const float n = (float)nd;
+    if (!(leg->radii_sum + n <= FLT_MAX))
+        return 1;
+    if (n == 0.0f)
+        return 2;
+    const double far = leg->sum_sq - nd;
+    if (far < 0.0)
+        return 3;
+    const double close = nd - leg->diff_sq;
+    if (close < 0.0)
+        return 4;
+
+    const float s = 0.5f / n;
+    const float a = (leg->rr_diff + n) * s;
+    const float h = sqrtf(((float)far * s) * ((float)close * s));
+
+    if (midjoint_pos) {
+        midjoint_pos->x = base->x + a * u.x - h * u.y;
+        midjoint_pos->y = base->y + a * u.y + h * u.x;
+    }
+    if (midjoint_neg) {
+        midjoint_neg->x = base->x + a * u.x + h * u.y;
+        midjoint_neg->y = base->y + a * u.y - h * u.x;
+    }
+    return 0;
+}
+
+/* Inigo Quilez's form (iquilezles.org/articles/simpleik), as published:
+ *   w = n + r^2 - R^2,  s = max(4 r^2 n - w^2, 0),
+ *   midjoint = (w u + perp(u) sqrt(s)) * 0.5 / n
+ * K before factoring, with a clamp. Quilez has no reach check; this adds the
+ * shared one so statuses match the other solvers. */
+int planar_two_link_solve_circles_quilez(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg) {
+    reachability_values values;
+    const int reachability = check_reachability(limb, &values);
+    if (reachability)
+        return reachability;
+
+    const vec2 u = values.u;
+    const float n = values.n;
+    const float r = limb->r, R = limb->R;
+
+    const float w = n + r * r - R * R;
+    const float k = 4.0f * r * r * n - w * w;
+    const float t = sqrtf(k > 0.0f ? k : 0.0f);
+    const float sc = 0.5f / n;
+
+    if (midjoint_pos) {
+        midjoint_pos->x = limb->base.x + (w * u.x - u.y * t) * sc;
+        midjoint_pos->y = limb->base.y + (w * u.y + u.x * t) * sc;
+    }
+    if (midjoint_neg) {
+        midjoint_neg->x = limb->base.x + (w * u.x + u.y * t) * sc;
+        midjoint_neg->y = limb->base.y + (w * u.y - u.x * t) * sc;
+    }
+    return 0;
+}
 static int planar_two_link_solve_cosines(const planar_two_link_limb *limb, vec2 *midjoint_pos, vec2 *midjoint_neg) {
     reachability_values values;
     const int reachability = check_reachability(limb, &values);
@@ -247,6 +482,59 @@ static solver_result run_solver(size_t iterations, const planar_two_link_limb *i
     return result;
 }
 
+typedef int (*leg_solver_fn)(const planar_two_link_leg *leg, const vec2 *base, const vec2 *end_effector,
+                             vec2 *midjoint_pos, vec2 *midjoint_neg);
+
+/* The leg's constants are made once, outside the timed loop. */
+static solver_result run_leg_solver(size_t iterations, const planar_two_link_limb *input, leg_solver_fn solver, int both) {
+    leg_solver_fn volatile call = solver;
+    const planar_two_link_leg leg = planar_two_link_leg_make(input->r, input->R);
+    const vec2 base = input->base, end = input->end_effector;
+    vec2 midjoint = { 0, 0 }, midjoint_neg = { 0, 0 };
+    vec2 *neg = both ? &midjoint_neg : NULL;
+    int status = 0;
+
+    clock_t start = clock();
+    for (size_t i = 0; i < iterations; ++i)
+        status = call(&leg, &base, &end, &midjoint, neg);
+    clock_t end_t = clock();
+
+    solver_result result = { 0 };
+    result.status = status;
+    result.midjoint = midjoint;
+    result.midjoint_neg = midjoint_neg;
+    result.has_neg = both;
+    result.iterations = iterations;
+    result.elapsed_seconds = elapsed_seconds(start, end_t);
+    return result;
+}
+
+typedef int (*leg_dbl_solver_fn)(const planar_two_link_leg_dbl *leg, const vec2 *base, const vec2 *end_effector,
+                                 vec2 *midjoint_pos, vec2 *midjoint_neg);
+
+static solver_result run_leg_dbl_solver(size_t iterations, const planar_two_link_limb *input, leg_dbl_solver_fn solver, int both) {
+    leg_dbl_solver_fn volatile call = solver;
+    const planar_two_link_leg_dbl leg = planar_two_link_leg_dbl_make(input->r, input->R);
+    const vec2 base = input->base, end = input->end_effector;
+    vec2 midjoint = { 0, 0 }, midjoint_neg = { 0, 0 };
+    vec2 *neg = both ? &midjoint_neg : NULL;
+    int status = 0;
+
+    clock_t start = clock();
+    for (size_t i = 0; i < iterations; ++i)
+        status = call(&leg, &base, &end, &midjoint, neg);
+    clock_t end_t = clock();
+
+    solver_result result = { 0 };
+    result.status = status;
+    result.midjoint = midjoint;
+    result.midjoint_neg = midjoint_neg;
+    result.has_neg = both;
+    result.iterations = iterations;
+    result.elapsed_seconds = elapsed_seconds(start, end_t);
+    return result;
+}
+
 #ifdef KINETEST_C3
 typedef limb__Reachability (*c3_solver_fn)(const limb__Limb *limb, limb__Vec2 *midjoint_pos, limb__Vec2 *midjoint_neg);
 
@@ -277,7 +565,63 @@ static solver_result run_c3_solver(size_t iterations, const planar_two_link_limb
     result.elapsed_seconds = elapsed_seconds(start, end);
     return result;
 }
+typedef limb__Reachability (*c3_leg_solver_fn)(limb__Leg *leg, limb__Vec2 *base, limb__Vec2 *end_effector,
+                                               limb__Vec2 *midjoint_pos, limb__Vec2 *midjoint_neg);
+
+/* The leg's constants are made once, outside the timed loop. */
+static solver_result run_c3_leg_solver(size_t iterations, const planar_two_link_limb *input, c3_leg_solver_fn solver, int both) {
+    c3_leg_solver_fn volatile call = solver;
+    limb__Leg leg = c3_planar_two_link_leg_make(input->r, input->R);
+    limb__Vec2 base = { input->base.x, input->base.y }, end = { input->end_effector.x, input->end_effector.y };
+    limb__Vec2 midjoint = { 0, 0 }, midjoint_neg = { 0, 0 };
+    limb__Vec2 *neg = both ? &midjoint_neg : NULL;
+    int status = 0;
+
+    clock_t start = clock();
+    for (size_t i = 0; i < iterations; ++i)
+        status = (int)call(&leg, &base, &end, &midjoint, neg);
+    clock_t end_t = clock();
+
+    solver_result result = { 0 };
+    result.status = status;
+    result.midjoint.x = midjoint[0];
+    result.midjoint.y = midjoint[1];
+    result.midjoint_neg.x = midjoint_neg[0];
+    result.midjoint_neg.y = midjoint_neg[1];
+    result.has_neg = both;
+    result.iterations = iterations;
+    result.elapsed_seconds = elapsed_seconds(start, end_t);
+    return result;
+}
+typedef limb__Reachability (*c3_leg_dbl_solver_fn)(limb__LegDbl *leg, limb__Vec2 *base, limb__Vec2 *end_effector,
+                                                   limb__Vec2 *midjoint_pos, limb__Vec2 *midjoint_neg);
+
+static solver_result run_c3_leg_dbl_solver(size_t iterations, const planar_two_link_limb *input, c3_leg_dbl_solver_fn solver, int both) {
+    c3_leg_dbl_solver_fn volatile call = solver;
+    limb__LegDbl leg = c3_planar_two_link_leg_dbl_make(input->r, input->R);
+    limb__Vec2 base = { input->base.x, input->base.y }, end = { input->end_effector.x, input->end_effector.y };
+    limb__Vec2 midjoint = { 0, 0 }, midjoint_neg = { 0, 0 };
+    limb__Vec2 *neg = both ? &midjoint_neg : NULL;
+    int status = 0;
+
+    clock_t start = clock();
+    for (size_t i = 0; i < iterations; ++i)
+        status = (int)call(&leg, &base, &end, &midjoint, neg);
+    clock_t end_t = clock();
+
+    solver_result result = { 0 };
+    result.status = status;
+    result.midjoint.x = midjoint[0];
+    result.midjoint.y = midjoint[1];
+    result.midjoint_neg.x = midjoint_neg[0];
+    result.midjoint_neg.y = midjoint_neg[1];
+    result.has_neg = both;
+    result.iterations = iterations;
+    result.elapsed_seconds = elapsed_seconds(start, end_t);
+    return result;
+}
 #endif
+
 
 
 static void print_solver_result(const char *label, solver_result result) {
@@ -349,7 +693,7 @@ int main(int argc, char **argv) {
 
     /* Each solver runs twice: requesting one midjoint ("circles"), and both
      * ("circles both"). */
-    struct { const char *label; solver_result result; } rows[32];
+    struct { const char *label; solver_result result; } rows[64];
     int nrows = 0;
 #define ROWS(name, run, ...)                                                         \
     do {                                                                             \
@@ -361,11 +705,23 @@ int main(int argc, char **argv) {
 
     ROWS("cosines", run_solver, planar_two_link_solve_cosines);
     ROWS("circles", run_solver, planar_two_link_solve_circles);
+    ROWS("circles k", run_solver, planar_two_link_solve_circles_k);
+    ROWS("circles k guard", run_solver, planar_two_link_solve_circles_k_guard);
+    ROWS("circles k leg", run_leg_solver, planar_two_link_solve_circles_k_leg);
+    ROWS("circles k dbl", run_solver, planar_two_link_solve_circles_k_dbl);
+    ROWS("circles k leg dbl", run_leg_dbl_solver, planar_two_link_solve_circles_k_leg_dbl);
+    ROWS("circles quilez", run_solver, planar_two_link_solve_circles_quilez);
 #ifdef KINETEST_C3
     /* C3 has no const pointers, so its generated header takes limb__Limb *;
      * the solvers never write through it. */
     ROWS("c3 cosines", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_cosines);
     ROWS("c3 circles", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_circles);
+    ROWS("c3 circles k", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_circles_k);
+    ROWS("c3 circles k guard", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_circles_k_guard);
+    ROWS("c3 circles k leg", run_c3_leg_solver, c3_planar_two_link_solve_circles_k_leg);
+    ROWS("c3 circles k dbl", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_circles_k_dbl);
+    ROWS("c3 circles k leg dbl", run_c3_leg_dbl_solver, c3_planar_two_link_solve_circles_k_leg_dbl);
+    ROWS("c3 circles quilez", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_circles_quilez);
 #endif
 #ifdef KINETEST_ASM
     ROWS("asm circles", run_c3_solver, asm_planar_two_link_solve_circles);
