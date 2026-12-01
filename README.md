@@ -75,6 +75,19 @@ Circles timings on an i7-1260P P-core (`taskset -c 0`, 40M iterations, GCC 14 `-
 | ----------- | ---------- | ----------- | ---------------- | --------------- |
 | 4.2 ns      | 3.3 ns     | 3.3 ns      | 4.6 ns           | 2.8 ns          |
 
+Requesting both midjoints (the `... both` rows of `kinetest`), measured together in one
+run on a warmer laptop (so ~10% above the table above):
+
+| solver | one midjoint | both | extra |
+| ------ | -----------: | ---: | ----: |
+| cosines (C) | 26.9 ns | 30.8 ns | +3.9 ns |
+| circles (C) | 4.8 ns | 6.4 ns | +1.6 ns |
+| c3 cosines | 26.0 ns | 29.3 ns | +3.3 ns |
+| c3 circles | 3.5 ns | 4.2 ns | +0.7 ns |
+| asm circles | 3.5 ns | 3.8 ns | +0.3 ns |
+| asm circles fast | 4.9 ns | 5.3 ns | +0.4 ns |
+| asm circles fma | 3.1 ns | 3.2 ns | +0.2 ns |
+
 With the rewrite, C3 matches the SSE2 asm. GCC's C stays slower because of its codegen, not
 the math: built with clang, the same C runs at about 2.9 ns. The NaN/inf checks required by
 the reachability rules below cost about 0.2 ns in C3 and the asm, and nothing measurable in
@@ -109,11 +122,11 @@ int planar_two_link_solve_circles(const planar_two_link_limb *limb,
   `0`; otherwise they are left untouched.
 - `planar_two_link_solve_cosines`, the C3 solvers (`Limb`, `Vec2`, returning
   `Reachability`) and the asm solvers have the same signature and struct layout.
-- The second solution is nearly free with circles (it reuses all the shared work: about
-  0.2–0.8 ns extra) and costs one more `cos`/`sin` pair with cosines (about 4 ns).
+- The second solution is cheap with circles, since it reuses all the shared work, and
+  costs one more `cos`/`sin` pair with cosines (see the benchmark below).
 
-The benchmark times one solution per call. The conformance suite checks both, and that
-every solver returns the same status and the same bits whichever outputs are requested.
+The conformance suite checks both solutions, and that every solver returns the same status
+and the same bits whichever outputs are requested.
 
 ## Reachability rules
 
@@ -175,6 +188,9 @@ Use the json flag to take advantage of the table.py script to format the output:
 ```bash
 ./kinetest --json 40000000 0 1 3 2 5 4 | python3 table.py
 ```
+
+Every solver gets two rows: requesting one midjoint, and `... both` requesting both
+solutions (`neg_x`/`neg_y` show the second one).
 
 ## Godot
 

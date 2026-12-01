@@ -176,6 +176,8 @@ typedef int (*solver_fn)(const planar_two_link_limb *limb, vec2 *midjoint_pos, v
 typedef struct solver_result {
     int status;
     vec2 midjoint;
+    vec2 midjoint_neg;
+    int has_neg;
     size_t iterations;
     double elapsed_seconds;
 } solver_result;
@@ -216,64 +218,70 @@ static const char *reachability_label(int status) {
     }
 }
 
-/* Times one solution per call (midjoint_pos), like the original benchmark. */
-static solver_result run_solver(size_t iterations, const planar_two_link_limb *input, solver_fn solver) {
+/* Times solver calls requesting midjoint_pos only, or both solutions. The
+ * solver is called through a volatile pointer so the compiler cannot inline
+ * it into the loop and hoist or delete the repeated, identical work (the C3
+ * and asm solvers are opaque calls anyway, being in other files). */
+static solver_result run_solver(size_t iterations, const planar_two_link_limb *input, solver_fn solver, int both) {
+    solver_fn volatile call = solver;
     planar_two_link_limb limb = *input;
-    vec2 midjoint = { 0, 0 };
-    clock_t start = 0;
-    clock_t end = 0;
+    vec2 midjoint = { 0, 0 }, midjoint_neg = { 0, 0 };
+    vec2 *neg = both ? &midjoint_neg : NULL;
     int status = 0;
 
-    start = clock();
+    clock_t start = clock();
     for (size_t i = 0; i < iterations; ++i)
-        status = solver(&limb, &midjoint, NULL);
-    end = clock();
+        status = call(&limb, &midjoint, neg);
+    clock_t end = clock();
 
-    {
-        solver_result result = { 0 };
-        result.status = status;
-        result.midjoint = midjoint;
-        result.iterations = iterations;
-        result.elapsed_seconds = elapsed_seconds(start, end);
-        return result;
-    }
+    solver_result result = { 0 };
+    result.status = status;
+    result.midjoint = midjoint;
+    result.midjoint_neg = midjoint_neg;
+    result.has_neg = both;
+    result.iterations = iterations;
+    result.elapsed_seconds = elapsed_seconds(start, end);
+    return result;
 }
 
 #ifdef KINETEST_C3
 typedef limb__Reachability (*c3_solver_fn)(const limb__Limb *limb, limb__Vec2 *midjoint_pos, limb__Vec2 *midjoint_neg);
 
-static solver_result run_c3_solver(size_t iterations, const planar_two_link_limb *input, c3_solver_fn solver) {
+static solver_result run_c3_solver(size_t iterations, const planar_two_link_limb *input, c3_solver_fn solver, int both) {
+    c3_solver_fn volatile call = solver;
     limb__Limb limb = { 0 };
     limb.base         = (limb__Vec2){ input->base.x, input->base.y };
     limb.end_effector = (limb__Vec2){ input->end_effector.x, input->end_effector.y };
     limb.r            = input->r;
     limb.rr           = input->R;
-    limb__Vec2 midjoint = { 0, 0 };
+    limb__Vec2 midjoint = { 0, 0 }, midjoint_neg = { 0, 0 };
+    limb__Vec2 *neg = both ? &midjoint_neg : NULL;
     int status = 0;
 
     clock_t start = clock();
     for (size_t i = 0; i < iterations; ++i)
-        status = (int)solver(&limb, &midjoint, NULL);
+        status = (int)call(&limb, &midjoint, neg);
     clock_t end = clock();
 
-    {
-        solver_result result = { 0 };
-        result.status = status;
-        result.midjoint.x = midjoint[0];
-        result.midjoint.y = midjoint[1];
-        result.iterations = iterations;
-        result.elapsed_seconds = elapsed_seconds(start, end);
-        return result;
-    }
+    solver_result result = { 0 };
+    result.status = status;
+    result.midjoint.x = midjoint[0];
+    result.midjoint.y = midjoint[1];
+    result.midjoint_neg.x = midjoint_neg[0];
+    result.midjoint_neg.y = midjoint_neg[1];
+    result.has_neg = both;
+    result.iterations = iterations;
+    result.elapsed_seconds = elapsed_seconds(start, end);
+    return result;
 }
 #endif
 
 
 static void print_solver_result(const char *label, solver_result result) {
-    printf("%s: midjoint=(%f, %f) avg_ns=%0.3f total_ms=%0.6f reachability=%s\n",
-           label,
-           result.midjoint.x,
-           result.midjoint.y,
+    printf("%s: midjoint=(%f, %f) ", label, result.midjoint.x, result.midjoint.y);
+    if (result.has_neg)
+        printf("neg=(%f, %f) ", result.midjoint_neg.x, result.midjoint_neg.y);
+    printf("avg_ns=%0.3f total_ms=%0.6f reachability=%s\n",
            average_nanoseconds(result),
            elapsed_milliseconds(result),
            reachability_label(result.status));
@@ -299,6 +307,12 @@ static void print_json_solver_row(const char *label, solver_result result, int *
     print_json_number_or_null(result.midjoint.x);
     printf(",\"midjoint_y\":");
     print_json_number_or_null(result.midjoint.y);
+    /* Every row has the neg columns (null when not requested) so tabulated
+     * output stays one table. */
+    printf(",\"neg_x\":");
+    print_json_number_or_null(result.has_neg ? result.midjoint_neg.x : NAN);
+    printf(",\"neg_y\":");
+    print_json_number_or_null(result.has_neg ? result.midjoint_neg.y : NAN);
     printf(",\"avg_ns\":%.3f,\"total_ms\":%.6f,\"reachability\":\"%s\"}",
            average_nanoseconds(result),
            elapsed_milliseconds(result),
@@ -307,8 +321,6 @@ static void print_json_solver_row(const char *label, solver_result result, int *
 
 #ifndef KINETEST_NO_MAIN /* tests/harness.c includes this file for its solvers */
 int main(int argc, char **argv) {
-    solver_result cosines_result = { 0 };
-    solver_result circles_result = { 0 };
     int json_output = 0;
     int argi = 1;
 
@@ -332,63 +344,47 @@ int main(int argc, char **argv) {
 
     size_t iterations = (size_t)strtoul(argv[argi], NULL, 10);
 
-    cosines_result = run_solver(iterations, &limb, planar_two_link_solve_cosines);
-    circles_result = run_solver(iterations, &limb, planar_two_link_solve_circles);
+    /* Each solver runs twice: requesting one midjoint ("circles"), and both
+     * ("circles both"). */
+    struct { const char *label; solver_result result; } rows[20];
+    int nrows = 0;
+#define ROWS(name, run, ...)                                                         \
+    do {                                                                             \
+        rows[nrows].label = name;                                                    \
+        rows[nrows++].result = run(iterations, &limb, __VA_ARGS__, 0);               \
+        rows[nrows].label = name " both";                                            \
+        rows[nrows++].result = run(iterations, &limb, __VA_ARGS__, 1);               \
+    } while (0)
+
+    ROWS("cosines", run_solver, planar_two_link_solve_cosines);
+    ROWS("circles", run_solver, planar_two_link_solve_circles);
 #ifdef KINETEST_C3
     /* C3 has no const pointers, so its generated header takes limb__Limb *;
      * the solvers never write through it. */
-    solver_result c3_cosines_result = run_c3_solver(iterations, &limb, (c3_solver_fn)c3_planar_two_link_solve_cosines);
-    solver_result c3_circles_result = run_c3_solver(iterations, &limb, (c3_solver_fn)c3_planar_two_link_solve_circles);
+    ROWS("c3 cosines", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_cosines);
+    ROWS("c3 circles", run_c3_solver, (c3_solver_fn)c3_planar_two_link_solve_circles);
 #endif
 #ifdef KINETEST_ASM
-    solver_result asm_result = run_c3_solver(iterations, &limb, asm_planar_two_link_solve_circles);
+    ROWS("asm circles", run_c3_solver, asm_planar_two_link_solve_circles);
 #if KINETEST_ASM_X86_64
-    solver_result asm_fast_result = run_c3_solver(iterations, &limb, asm_planar_two_link_solve_circles_fast);
+    ROWS("asm circles fast", run_c3_solver, asm_planar_two_link_solve_circles_fast);
 #endif
-    const int have_fma = cpu_has_avx2_fma();
-    solver_result asm_fma_result = { 0 };
-    if (have_fma)
-        asm_fma_result = run_c3_solver(iterations, &limb, asm_planar_two_link_solve_circles_fma);
+    if (cpu_has_avx2_fma())
+        ROWS("asm circles fma", run_c3_solver, asm_planar_two_link_solve_circles_fma);
 #endif
+#undef ROWS
 
     if (json_output != 0) {
         int needs_comma = 0;
-
         printf("[\n");
-        print_json_solver_row("cosines", cosines_result, &needs_comma);
-        print_json_solver_row("circles", circles_result, &needs_comma);
-#ifdef KINETEST_C3
-        print_json_solver_row("c3 cosines", c3_cosines_result, &needs_comma);
-        print_json_solver_row("c3 circles", c3_circles_result, &needs_comma);
-#endif
-#ifdef KINETEST_ASM
-        print_json_solver_row("asm circles", asm_result, &needs_comma);
-#if KINETEST_ASM_X86_64
-        print_json_solver_row("asm circles fast", asm_fast_result, &needs_comma);
-#endif
-        if (have_fma)
-            print_json_solver_row("asm circles fma", asm_fma_result, &needs_comma);
-#endif
-
+        for (int i = 0; i < nrows; ++i)
+            print_json_solver_row(rows[i].label, rows[i].result, &needs_comma);
         printf("\n]\n");
         return 0;
     }
 
-    print_solver_result("cosines", cosines_result);
-    print_solver_result("circles", circles_result);
-#ifdef KINETEST_C3
-    print_solver_result("c3 cosines", c3_cosines_result);
-    print_solver_result("c3 circles", c3_circles_result);
-#endif
-#ifdef KINETEST_ASM
-    print_solver_result("asm circles", asm_result);
-#if KINETEST_ASM_X86_64
-    print_solver_result("asm circles fast", asm_fast_result);
-#endif
-    if (have_fma)
-        print_solver_result("asm circles fma", asm_fma_result);
-#endif
-
+    for (int i = 0; i < nrows; ++i)
+        print_solver_result(rows[i].label, rows[i].result);
     return 0;
 }
 #endif /* KINETEST_NO_MAIN */
