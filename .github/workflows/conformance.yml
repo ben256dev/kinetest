@@ -1,0 +1,141 @@
+# IK conformance suite on real hardware: Linux, Windows and macOS, x86-64 and
+# arm64. One Linux job cross-compiles everything (zig + c3c); each platform job
+# runs the binaries, builds the harness with its own compiler where available,
+# and runs the GDScript/NativeIK runner in Godot. The last job checks all
+# results against exact geometry and against each other.
+name: conformance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ZIG_VERSION: 0.17.0
+  ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+  C3C_VERSION: v0.8.6
+  C3C_SHA256: 64aa41273bf49a28b052cf7ea0597bb8a303035162a0ecb287921336f4e827d5
+  GODOT_VERSION: 4.7.2-stable
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zig, c3c and Godot (pinned, checksummed)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -sSLo zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -
+          tar xf zig.tar.xz && echo "$PWD/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
+          curl -sSLo c3.tar.gz "https://github.com/c3lang/c3c/releases/download/$C3C_VERSION/c3-linux.tar.gz"
+          echo "$C3C_SHA256  c3.tar.gz" | sha256sum -c -
+          tar xzf c3.tar.gz && echo "$PWD/c3" >> "$GITHUB_PATH"
+          base="https://github.com/godotengine/godot/releases/download/$GODOT_VERSION"
+          curl -sSLO "$base/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -O "$base/SHA512-SUMS.txt"
+          grep " Godot_v${GODOT_VERSION}_linux.x86_64.zip\$" SHA512-SUMS.txt | sha512sum -c -
+          unzip -q "Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          echo "GODOT=$PWD/Godot_v${GODOT_VERSION}_linux.x86_64" >> "$GITHUB_ENV"
+      - name: Generate cases
+        run: python3 tests/gen_cases.py
+      - name: Cross-compile harness, C3 libraries and Godot extensions
+        run: |
+          set -euo pipefail
+          for t in linux-x86_64 linux-aarch64 windows-x86_64 windows-aarch64 macos-x86_64 macos-aarch64; do
+            tests/cross_build.sh "$t"
+            TARGET="$t" godot/native/build.sh
+          done
+          # C3 libraries for each platform's own compiler/ABI (MSVC on Windows)
+          for pair in linux-x86_64:linux-x64 linux-aarch64:linux-aarch64 windows-x86_64:windows-x64 \
+                      windows-aarch64:windows-aarch64 macos-x86_64:macos-x64 macos-aarch64:macos-aarch64; do
+            t=${pair%%:*} c=${pair##*:}
+            mkdir -p "tests/out/c3native-$t"
+            (cd "tests/out/c3native-$t" && c3c static-lib ../../../c3/ik.c3 --target "$c" -O3 -o limb)
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: |
+            tests/out/cases.bin
+            tests/out/*/harness*
+            tests/out/c3native-*/
+            godot/native/bin/
+          if-no-files-found: error
+
+  run:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04,     target: linux-x86_64,    cc: gcc,   godot: linux.x86_64.zip,      godot_bin: Godot_v4.7.2-stable_linux.x86_64 }
+          - { os: ubuntu-24.04-arm, target: linux-aarch64,   cc: gcc,   godot: linux.arm64.zip,       godot_bin: Godot_v4.7.2-stable_linux.arm64 }
+          - { os: windows-latest,   target: windows-x86_64,  cc: clang, godot: win64.exe.zip,         godot_bin: Godot_v4.7.2-stable_win64_console.exe }
+          - { os: windows-11-arm,   target: windows-aarch64, cc: clang, godot: windows_arm64.exe.zip, godot_bin: Godot_v4.7.2-stable_windows_arm64_console.exe }
+          - { os: macos-latest,     target: macos-aarch64,   cc: clang, godot: macos.universal.zip,   godot_bin: Godot.app/Contents/MacOS/Godot }
+          - { os: macos-15-intel,   target: macos-x86_64,    cc: clang, godot: macos.universal.zip,   godot_bin: Godot.app/Contents/MacOS/Godot }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+      - name: Install Godot (checksummed)
+        run: |
+          set -euo pipefail
+          zip="Godot_v${GODOT_VERSION}_${{ matrix.godot }}"
+          base="https://github.com/godotengine/godot/releases/download/$GODOT_VERSION"
+          curl -sSLO "$base/$zip" -O "$base/SHA512-SUMS.txt"
+          sum=$(grep " $zip\$" SHA512-SUMS.txt | cut -d' ' -f1)
+          got=$( (sha512sum "$zip" 2>/dev/null || shasum -a 512 "$zip") | cut -d' ' -f1)
+          [[ "$sum" == "$got" ]] || { echo "checksum mismatch for $zip"; exit 1; }
+          unzip -q "$zip" -d "$RUNNER_TEMP/godot"
+          chmod +x "$RUNNER_TEMP/godot/${{ matrix.godot_bin }}" || true
+          echo "GODOT=$RUNNER_TEMP/godot/${{ matrix.godot_bin }}" >> "$GITHUB_ENV"
+      - name: Run conformance cases
+        env:
+          CC: ${{ matrix.cc }}
+        run: tests/ci_run.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.target }}
+          path: tests/out/results/
+          if-no-files-found: warn
+
+  check:
+    needs: run
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+          merge-multiple: true
+      - name: Check against exact geometry and across platforms
+        run: |
+          set -o pipefail
+          ls -la results
+          # Baseline first: Linux x86-64 with gcc, then Godot on Linux, then the rest.
+          files=()
+          for f in results/linux-x86_64-native.bin results/linux-x86_64-godot.bin results/*.bin; do
+            [[ -f "$f" && " ${files[*]} " != *" $f "* ]] && files+=("$f")
+          done
+          python3 tests/check.py tests/out/cases.bin "${files[@]}" | tee report.txt
+          status=${PIPESTATUS[0]}
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report
+          path: report.txt
