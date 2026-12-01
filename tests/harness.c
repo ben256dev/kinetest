@@ -130,6 +130,23 @@ static void run_asm_circles(const Case *c, Out *o, int orientation) { run_limb(c
 static void run_asm_fast(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_fast); }
 #endif
 static void run_asm_fma(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_fma); }
+static void run_asm_k(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_k); }
+static void run_asm_k_fma(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_k_fma); }
+static void run_asm_k_dbl(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_k_dbl); }
+/* Leg asm: the case's leg is made per case (by the C3 maker), then the
+ * solver is checked the same four ways as the others. */
+#define ASM_LEG_CALL(name, leg_t, make, solve)                                    \
+    static limb__Reachability name(const limb__Limb *l, limb__Vec2 *p, limb__Vec2 *n) { \
+        leg_t leg = make(l->r, l->rr);                                            \
+        limb__Vec2 base = l->base, end = l->end_effector;                         \
+        return solve(&leg, &base, &end, p, n);                                    \
+    }
+ASM_LEG_CALL(asm_leg_call, limb__Leg, c3_planar_two_link_leg_make, asm_planar_two_link_solve_circles_k_leg)
+ASM_LEG_CALL(asm_leg_fma_call, limb__Leg, c3_planar_two_link_leg_make, asm_planar_two_link_solve_circles_k_leg_fma)
+ASM_LEG_CALL(asm_leg_dbl_call, limb__LegDbl, c3_planar_two_link_leg_dbl_make, asm_planar_two_link_solve_circles_k_leg_dbl)
+static void run_asm_k_leg(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_leg_call); }
+static void run_asm_k_leg_fma(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_leg_fma_call); }
+static void run_asm_k_leg_dbl(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_leg_dbl_call); }
 #endif
 #ifdef KINETEST_FASM
 static void run_fasm_circles(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, fasm_planar_two_link_solve_circles); }
@@ -169,7 +186,7 @@ int main(int argc, char **argv) {
     }
     fclose(in);
 
-    Impl impls[64];
+    Impl impls[96];
     int n = 0;
     /* "<name>" is the positive solution, "<name> neg" the mirror. */
 #define BOTH(name, fn)                                    \
@@ -204,6 +221,14 @@ int main(int argc, char **argv) {
         BOTH("asm circles fma", run_asm_fma);
     else
         fprintf(stderr, "note: CPU lacks AVX2/FMA, skipping asm circles fma\n");
+    BOTH("asm circles k", run_asm_k);
+    BOTH("asm circles k dbl", run_asm_k_dbl);
+    BOTH("asm circles k leg", run_asm_k_leg);
+    BOTH("asm circles k leg dbl", run_asm_k_leg_dbl);
+    if (cpu_has_avx2_fma()) {
+        BOTH("asm circles k fma", run_asm_k_fma);
+        BOTH("asm circles k leg fma", run_asm_k_leg_fma);
+    }
 #endif
 #ifdef KINETEST_FASM
     BOTH("fasm circles", run_fasm_circles);

@@ -693,7 +693,7 @@ int main(int argc, char **argv) {
 
     /* Each solver runs twice: requesting one midjoint ("circles"), and both
      * ("circles both"). */
-    struct { const char *label; solver_result result; } rows[64];
+    struct { const char *label; solver_result result; } rows[96];
     int nrows = 0;
 #define ROWS(name, run, ...)                                                         \
     do {                                                                             \
@@ -730,6 +730,14 @@ int main(int argc, char **argv) {
 #endif
     if (cpu_has_avx2_fma())
         ROWS("asm circles fma", run_c3_solver, asm_planar_two_link_solve_circles_fma);
+    ROWS("asm circles k", run_c3_solver, asm_planar_two_link_solve_circles_k);
+    ROWS("asm circles k dbl", run_c3_solver, asm_planar_two_link_solve_circles_k_dbl);
+    ROWS("asm circles k leg", run_c3_leg_solver, asm_planar_two_link_solve_circles_k_leg);
+    ROWS("asm circles k leg dbl", run_c3_leg_dbl_solver, asm_planar_two_link_solve_circles_k_leg_dbl);
+    if (cpu_has_avx2_fma()) {
+        ROWS("asm circles k fma", run_c3_solver, asm_planar_two_link_solve_circles_k_fma);
+        ROWS("asm circles k leg fma", run_c3_leg_solver, asm_planar_two_link_solve_circles_k_leg_fma);
+    }
 #endif
 #ifdef KINETEST_FASM
     ROWS("fasm circles", run_c3_solver, fasm_planar_two_link_solve_circles);
