@@ -21,7 +21,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install zig, c3c and Godot (pinned, checksummed)
         run: |
           set -euo pipefail
@@ -53,7 +53,7 @@ jobs:
             mkdir -p "tests/out/c3native-$t"
             (cd "tests/out/c3native-$t" && c3c static-lib ../../../c3/ik.c3 --target "$c" -O3 -o limb)
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: build
           path: |
@@ -80,8 +80,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           name: build
       - name: Install Godot (checksummed)
@@ -89,18 +89,25 @@ jobs:
           set -euo pipefail
           zip="Godot_v${GODOT_VERSION}_${{ matrix.godot }}"
           base="https://github.com/godotengine/godot/releases/download/$GODOT_VERSION"
-          curl -sSLO "$base/$zip" -O "$base/SHA512-SUMS.txt"
+          echo "downloading $zip"
+          curl -fsSL --retry 5 --retry-all-errors -o "$zip" "$base/$zip"
+          curl -fsSL --retry 5 --retry-all-errors -o SHA512-SUMS.txt "$base/SHA512-SUMS.txt"
+          ls -la "$zip" SHA512-SUMS.txt
           sum=$(grep " $zip\$" SHA512-SUMS.txt | cut -d' ' -f1)
-          got=$( (sha512sum "$zip" 2>/dev/null || shasum -a 512 "$zip") | cut -d' ' -f1)
-          [[ "$sum" == "$got" ]] || { echo "checksum mismatch for $zip"; exit 1; }
+          if command -v sha512sum >/dev/null; then got=$(sha512sum "$zip" | cut -d' ' -f1)
+          else got=$(shasum -a 512 "$zip" | cut -d' ' -f1); fi
+          echo "expected $sum"
+          echo "got      $got"
+          [[ -n "$sum" && "$sum" == "$got" ]] || { echo "::error::checksum mismatch for $zip"; exit 1; }
           unzip -q "$zip" -d "$RUNNER_TEMP/godot"
+          ls "$RUNNER_TEMP/godot"
           chmod +x "$RUNNER_TEMP/godot/${{ matrix.godot_bin }}" || true
           echo "GODOT=$RUNNER_TEMP/godot/${{ matrix.godot_bin }}" >> "$GITHUB_ENV"
       - name: Run conformance cases
         env:
           CC: ${{ matrix.cc }}
         run: tests/ci_run.sh ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: results-${{ matrix.target }}
@@ -112,11 +119,11 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           name: build
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           pattern: results-*
           path: results
@@ -130,11 +137,22 @@ jobs:
           for f in results/linux-x86_64-native.bin results/linux-x86_64-godot.bin results/*.bin; do
             [[ -f "$f" && " ${files[*]} " != *" $f "* ]] && files+=("$f")
           done
-          python3 tests/check.py tests/out/cases.bin "${files[@]}" | tee report.txt
+          python3 tests/check.py --quiet tests/out/cases.bin "${files[@]}" | tee report.txt
           status=${PIPESTATUS[0]}
           { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # Also publish each section as an annotation: those are readable
+          # through the public API without signing in.
+          python3 - <<'PY'
+          import re
+          text = open("report.txt").read()
+          for title, body in re.findall(r"== (.+?) ==\n(.*?)(?=\n== |\nRESULT|\Z)", text, re.S):
+              body = body.strip()[:60000].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+              title = title[:200].replace("%", "%25").replace(",", "%2C").replace(":", "%3A")
+              print(f"::notice title={title}::{body}")
+          print("::notice title=result::" + text.strip().splitlines()[-1])
+          PY
           exit "$status"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: always()
         with:
           name: report
