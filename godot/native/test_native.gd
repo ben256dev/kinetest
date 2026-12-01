@@ -43,7 +43,7 @@ func _run() -> void:
 			_check(absf(pose.distance_to(point) - 70) < 0.01, "Lower link length")
 	for case in [[0, 0, 100, 70, 2], [200, 0, 100, 70, 3], [20, 0, 100, 70, 4],
 		[80, 60, 0, 70, 1], [80, 60, 100, -1, 1], [170, 0, 100, 70, 0],
-		[30, 0, 100, 70, 0], [100, 0, 100, 0, 0]]:
+		[30, 0, 100, 70, 0], [100, 0, 100, 0, 1]]:
 		var result: Array = native.benchmark(float(case[0]), float(case[1]), float(case[2]), float(case[3]), 1.0, 1.0, 0.0)
 		_check(int(result[6]) == case[4] and int(result[7]) == case[4], "Boundary status %s" % [case])
 		for j in range(6):
