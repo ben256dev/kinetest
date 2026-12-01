@@ -69,6 +69,35 @@ cc -c asm/ik_x86_64.S -o asm/ik_x86_64.o
 c3c compile c3/ik.c3 c3/asm_check.c3 asm/ik_x86_64.o -O3 -o asm_check && ./asm_check
 ```
 
+### fasmg version
+
+[`asm/ik_x86_64_fasmg.asm`](asm/ik_x86_64_fasmg.asm) is the same three x86-64 solvers
+written for [flat assembler g](https://flatassembler.net) (fasmg), exported as
+`fasm_planar_two_link_solve_circles` (and `_fast`, `_fma`) so they link next to the GAS
+versions. fasmg runs on Linux, Windows and macOS, and one source writes all three object
+formats, selected with `PLATFORM`:
+
+```bash
+asm/build_fasmg.sh linux asm/fasm.o      # ELF64; also: windows (MS64 COFF), macos (Mach-O 64)
+cc -o kinetest ik_speed_test.c asm/ik_x86_64.S asm/fasm.o -DKINETEST_C3 -DKINETEST_ASM -DKINETEST_FASM \
+   -Ic3/headers/linux-x64 c3/limb.a -lm -O3 -ffp-contract=off -Wall -Wextra
+```
+
+- It assembles to the **same instruction stream** as the GAS file (224 instructions on
+  Linux, 290 with the Windows prologues), and the conformance suite gets bit-identical
+  results from both, on every variant and both midjoints.
+- On Windows, the `.pdata`/`.xdata` unwind data are written out by hand (fasmg has no
+  `.seh_*` directives) and come out **byte-identical** to what clang generates from the
+  GAS version's directives.
+- On macOS the constants live in `__text`: fasmg's Mach-O package writes RIP-relative
+  references to another section as section-relative `X86_64_RELOC_SIGNED_4` relocations,
+  which zig's linker rejects. Within one section they resolve at assembly time, so the
+  object needs no relocations at all.
+
+`tests/run.sh`, `tests/cross_build.sh` and CI include the fasmg solvers whenever `fasmg` is
+on the PATH (`build_fasmg.sh` finds its `examples/x86/include` next to the executable, or
+set `FASMG_INCLUDE`).
+
 Circles timings on an i7-1260P P-core (`taskset -c 0`, 40M iterations, GCC 14 `-O3`):
 
 | circles (C) | c3 circles | asm circles | asm circles fast | asm circles fma |

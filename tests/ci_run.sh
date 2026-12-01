@@ -33,9 +33,11 @@ case "$target" in *x86_64) asm=asm/ik_x86_64.S ;; *) asm=asm/ik_aarch64.S ;; esa
 c3="$out/c3native-$target"
 lib=$(ls "$c3"/limb.* | head -1)
 hdr=$(dirname "$(find "$c3/headers" -name limb.h | head -1)")
+fasm=()   # fasmg object from the build job (x86-64 targets)
+[[ -f "$out/$target/fasm.o" ]] && fasm=(-DKINETEST_FASM "$out/$target/fasm.o")
 "${CC:-cc}" -std=gnu11 -O3 -ffp-contract=off -Wall -Wextra -Wno-unused-function \
     -DKINETEST_C3 -DKINETEST_ASM -DHARNESS_PLATFORM="\"$target-$(basename "${CC:-cc}")\"" \
-    -I"$hdr" -o "$out/harness-native$exe" tests/harness.c "$asm" "$lib" "${libs[@]}"
+    -I"$hdr" -o "$out/harness-native$exe" tests/harness.c "$asm" ${fasm[@]+"${fasm[@]}"} "$lib" "${libs[@]}"
 "$out/harness-native$exe" "$out/cases.bin" "$res/$target-native.bin"
 fi
 

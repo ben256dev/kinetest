@@ -13,6 +13,12 @@ if command -v c3c >/dev/null; then
     (cd c3 && c3c static-lib ik.c3 -O3 -o limb >/dev/null)
     defs+=(-DKINETEST_C3 -Ic3/headers/linux-x64) srcs+=(c3/limb.a)
     [[ "$(uname -m)" == x86_64 ]] && defs+=(-DKINETEST_ASM) srcs+=(asm/ik_x86_64.S)
+    if [[ "$(uname -m)" == x86_64 ]] && command -v "${FASMG:-fasmg}" >/dev/null; then
+        asm/build_fasmg.sh linux "$out/fasm-linux.o"
+        defs+=(-DKINETEST_FASM) srcs+=("$out/fasm-linux.o")
+    else
+        echo "WARNING: fasmg not found on PATH: skipping the fasmg solvers" >&2
+    fi
 else
     echo "WARNING: c3c not found on PATH: skipping the C3 and asm solvers" >&2
 fi

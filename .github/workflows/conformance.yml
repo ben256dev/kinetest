@@ -1,5 +1,5 @@
 # IK conformance suite on real hardware: Linux, Windows and macOS, x86-64 and
-# arm64. One Linux job cross-compiles everything (zig + c3c); each platform job
+# arm64. One Linux job cross-compiles everything (zig, c3c, fasmg); each platform job
 # runs the binaries, builds the harness with its own compiler where available,
 # and runs the GDScript/NativeIK runner in Godot. The last job checks all
 # results against exact geometry and against each other.
@@ -16,13 +16,15 @@ env:
   C3C_VERSION: v0.8.6
   C3C_SHA256: 64aa41273bf49a28b052cf7ea0597bb8a303035162a0ecb287921336f4e827d5
   GODOT_VERSION: 4.7.2-stable
+  FASMG_VERSION: l8vn
+  FASMG_SHA256: 943b81506942294505fc408f52fabdeedb96ff533397c400d663cab6fa10aefd
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - name: Install zig, c3c and Godot (pinned, checksummed)
+      - name: Install zig, c3c, fasmg and Godot (pinned, checksummed)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
@@ -32,6 +34,10 @@ jobs:
           curl -sSLo c3.tar.gz "https://github.com/c3lang/c3c/releases/download/$C3C_VERSION/c3-linux.tar.gz"
           echo "$C3C_SHA256  c3.tar.gz" | sha256sum -c -
           tar xzf c3.tar.gz && echo "$PWD/c3" >> "$GITHUB_PATH"
+          curl -fsSL --retry 5 --retry-all-errors -o fasmg.zip "https://flatassembler.net/fasmg.$FASMG_VERSION.zip"
+          echo "$FASMG_SHA256  fasmg.zip" | sha256sum -c -
+          unzip -q fasmg.zip -d fasmg && chmod +x fasmg/fasmg.x64 && mkdir -p bin
+          ln -s "$PWD/fasmg/fasmg.x64" bin/fasmg && echo "$PWD/bin" >> "$GITHUB_PATH"
           base="https://github.com/godotengine/godot/releases/download/$GODOT_VERSION"
           curl -sSLO "$base/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -O "$base/SHA512-SUMS.txt"
           grep " Godot_v${GODOT_VERSION}_linux.x86_64.zip\$" SHA512-SUMS.txt | sha512sum -c -
@@ -59,6 +65,7 @@ jobs:
           path: |
             tests/out/cases.bin
             tests/out/*/harness*
+            tests/out/*/fasm.o
             tests/out/c3native-*/
             godot/native/bin/
           if-no-files-found: error

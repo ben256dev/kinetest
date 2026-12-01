@@ -8,7 +8,7 @@
 # Needs: zig, c3c, wine, qemu-user-static.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-for tool in zig c3c wine; do
+for tool in zig c3c fasmg wine; do
     command -v "$tool" >/dev/null || { echo "error: $tool not found on PATH" >&2; exit 1; }
 done
 default_godot_win="$HOME/.local/opt/godot-4.7.2-win64/Godot_v4.7.2-stable_win64_console.exe"

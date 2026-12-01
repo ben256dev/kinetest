@@ -8,6 +8,7 @@
  * Each C/C3/asm solver is recorded twice: its positive midjoint as "<name>"
  * and its negative (mirror) midjoint as "<name> neg".
  *
+ *   KINETEST_FASM fasmg port of the x86-64 asm (asm/build_fasmg.sh object)
  *   KINETEST_ASM  hand-written asm: asm/ik_x86_64.S (fma variant only runs
  *                 when the CPU has AVX2 + FMA) or asm/ik_aarch64.S
  *
@@ -99,6 +100,11 @@ static void run_asm_fast(const Case *c, Out *o, int orientation) { run_limb(c, o
 #endif
 static void run_asm_fma(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, asm_planar_two_link_solve_circles_fma); }
 #endif
+#ifdef KINETEST_FASM
+static void run_fasm_circles(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, fasm_planar_two_link_solve_circles); }
+static void run_fasm_fast(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, fasm_planar_two_link_solve_circles_fast); }
+static void run_fasm_fma(const Case *c, Out *o, int orientation) { run_limb(c, o, orientation, fasm_planar_two_link_solve_circles_fma); }
+#endif
 
 #ifndef HARNESS_PLATFORM
 #define HARNESS_PLATFORM "unknown"
@@ -132,7 +138,7 @@ int main(int argc, char **argv) {
     }
     fclose(in);
 
-    Impl impls[32];
+    Impl impls[40];
     int n = 0;
     /* "<name>" is the positive solution, "<name> neg" the mirror. */
 #define BOTH(name, fn)                                    \
@@ -155,6 +161,12 @@ int main(int argc, char **argv) {
         BOTH("asm circles fma", run_asm_fma);
     else
         fprintf(stderr, "note: CPU lacks AVX2/FMA, skipping asm circles fma\n");
+#endif
+#ifdef KINETEST_FASM
+    BOTH("fasm circles", run_fasm_circles);
+    BOTH("fasm circles fast", run_fasm_fast);
+    if (cpu_has_avx2_fma())
+        BOTH("fasm circles fma", run_fasm_fma);
 #endif
     impls[n++] = (Impl){ "godot_c circles", 1, 1, run_godot_circles };
     impls[n++] = (Impl){ "godot_c cosines", 1, 1, run_godot_cosines };

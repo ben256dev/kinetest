@@ -18,3 +18,14 @@ limb__Reachability asm_planar_two_link_solve_circles_fma(const limb__Limb *, lim
 #else
 #error "no hand-written asm for this architecture: build without KINETEST_ASM"
 #endif
+
+/* fasmg port of the x86-64 solvers (asm/ik_x86_64_fasmg.asm), assembled
+ * separately with asm/build_fasmg.sh. Same API, fasm_ prefix. */
+#if defined(KINETEST_FASM)
+#if !(defined(__x86_64__) || defined(_M_X64))
+#error "KINETEST_FASM: the fasmg solvers are x86-64 only"
+#endif
+limb__Reachability fasm_planar_two_link_solve_circles(const limb__Limb *, limb__Vec2 *, limb__Vec2 *);
+limb__Reachability fasm_planar_two_link_solve_circles_fast(const limb__Limb *, limb__Vec2 *, limb__Vec2 *);
+limb__Reachability fasm_planar_two_link_solve_circles_fma(const limb__Limb *, limb__Vec2 *, limb__Vec2 *);
+#endif
